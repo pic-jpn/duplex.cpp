@@ -1,0 +1,323 @@
+# duplex.cpp
+
+[日本語](README.md)
+
+![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg) ![CMake](https://img.shields.io/badge/CMake-3.18%2B-064F8C.svg) ![C ABI](https://img.shields.io/badge/ABI-Stable%20C%20API%20v1-brightgreen.svg) ![Powered by llama.cpp](https://img.shields.io/badge/Powered%20by-llama.cpp%20%2B%20mtmd-orange.svg)
+
+**`duplex.cpp`** is a thin, ABI-stable C/C++ shim over [`llama.cpp`](https://github.com/ggml-org/llama.cpp) + `mtmd` (multimodal extension) designed for **real-time full-duplex voice interaction**.
+
+While incrementally appending 240ms–400ms microphone audio chunks into the KV cache, it runs a 1-step **Logit Probe** to decide turn-taking actions (wait / backchannel / speak / interrupt) and immediately rolls back temporary probe tokens or interrupted speech via **partial KV-cache rollback**—all behind a **stable C ABI** (`duplex.dll` / `libduplex.so` / `libduplex.dylib`) that completely isolates host runtimes from `llama.cpp`'s internal C/C++ structs.
+
+---
+
+## Architecture
+
+### 1. Component Overview (Separation of Concerns)
+
+`duplex.cpp` sits between your host voice application and `llama.cpp` / `mtmd`, encapsulating C++ struct changes and differences across audio encoder architectures:
+
+```mermaid
+flowchart TB
+    subgraph App["Host Application (Python / Rust / C#, etc.)"]
+        A1["Mic Input & Speaker Management"]
+        A2["Turn-Taking Logic & TTS Playback"]
+    end
+
+    subgraph Shim["duplex.cpp (duplex.dll / libduplex.so / libduplex.dylib)"]
+        S1["Stable C ABI (include/duplex.h)"]
+        S2["Audio Turn Manager (Streaming / Re-encode Switch)"]
+        S3["KV Rollback, Logit Probe & Sampler"]
+    end
+
+    subgraph Engine["llama.cpp + mtmd (ROCm / CUDA / Vulkan / Metal / CPU)"]
+        E1["mtmd Audio Encoder"]
+        E2["llama_context (KV Cache / Inference)"]
+    end
+
+    A1 & A2 <-->|"FFI / ctypes (opaque duplex_kv_handle*)"| S1
+    S1 --> S2 & S3
+    S2 <-->|"Direct C++ API"| E1
+    S3 <-->|"Direct C++ API"| E2
+```
+
+### 2. 240ms Chunk Execution Sequence
+
+During user speech, `duplex.cpp` executes the following cycle every 240ms–400ms (~50 ms/step probe latency and ~40 ms LLM TTFT measured on Gemma 4 E4B / ROCm):
+
+```mermaid
+sequenceDiagram
+    participant Mic as Microphone (240ms PCM)
+    participant App as Host App
+    participant Shim as duplex.cpp
+    participant KV as llama.cpp KV Cache
+
+    App->>Shim: duplex_kv_audio_begin(seq_id=0, start_pos, step_ms=240)
+    loop Every 240ms chunk (while user speaks)
+        Mic->>App: PCM float32 chunk
+        App->>Shim: duplex_kv_audio_push_and_sync(pcm)
+        alt Mode 1: Streaming Audio Encoder (e.g. Gemma 4)
+            Shim->>KV: Append only new audio embedding rows to KV tail
+        else Mode 2: Non-Causal Encoder (e.g. Qwen-Omni)
+            Shim->>KV: seq_rm(start_pos..-1) -> re-encode accumulated PCM
+        end
+        Shim-->>App: updated kv_pos
+
+        Note over App,KV: Turn-Taking Decision (Logit Probe)
+        App->>Shim: duplex_kv_decode_tokens(probe_tokens, start_pos=kv_pos, need_last_logit=1)
+        Shim->>KV: Evaluate temporary probe tokens
+        App->>Shim: duplex_kv_get_logits_subset([WAIT, BC, SPEAK, INT])
+        Shim-->>App: Return only the 4 probe logits
+        App->>Shim: duplex_kv_seq_rm(seq_id=0, p0=kv_pos, p1=-1)
+        Shim->>KV: Roll back probe tokens immediately
+    end
+
+    Note over App,KV: SPEAK triggered -> close audio turn & generate reply
+    App->>Shim: duplex_kv_audio_end(seq_id=0)
+    App->>Shim: duplex_kv_decode_tokens(turn_close_tokens, need_last_logit=1)
+    loop Token generation (until EOG)
+        App->>Shim: duplex_kv_sample_next(temp, top_k, seed)
+        Shim-->>App: next_token_id
+        App->>Shim: duplex_kv_decode_tokens([next_token_id], need_last_logit=1)
+    end
+```
+
+### 3. Multi-Sequence KV Cache Isolation (`seq_id=0` / `seq_id=1`)
+
+Initializing with `n_seq_max >= 2` lets a single model context maintain two independent KV spaces simultaneously—allowing real-time monitoring of user interruptions while the assistant is speaking without corrupting the main dialogue context:
+
+```mermaid
+flowchart LR
+    subgraph Seq0["seq_id = 0 : Main Dialogue KV"]
+        direction LR
+        P0["System Prompt"] --> U0["User Audio Embeddings (appended)"] --> R0["Assistant Reply Tokens"]
+    end
+
+    subgraph Seq1["seq_id = 1 : Overlap / Barge-in Monitor KV"]
+        direction LR
+        P1["Overlap Judge Prompt"] --> U1["Overlapping User Audio"] --> J1["CONTINUE / HOLD / YIELD / STEER"]
+    end
+```
+
+### 4. Automatic Dual-Mode Audio Ingestion
+
+`duplex_kv_audio_push_and_sync` automatically switches between two internal modes based on `mtmd_support_audio_stream()`, keeping host application code completely uniform:
+
+| Aspect | Mode 1: Stateful Streaming | Mode 2: Re-encode Fallback |
+|---|---|---|
+| **Example Models** | Gemma 4 (Causal Streaming Encoder) | Qwen-Omni / Ultravox (Non-Causal Encoder) |
+| **Internal Behavior** | `mtmd_audio_stream_push/step` appends only new embedding rows | Accumulates PCM per `seq_id` -> `seq_rm(start_pos)` -> re-encodes |
+| **Per-Chunk Cost** | Constant ($O(1)$) | Grows with utterance length ($O(T)$) |
+| **Recommended `step_ms`** | `240 ms` – `400 ms` | `480 ms` – `640 ms` |
+
+On initialization (`duplex_kv_create`), the shim also decodes 2 dummy tokens to empirically probe `seq_remove`, `partial_rollback`, and `state_snapshot` support before clearing the cache.
+
+---
+
+## Design Rationale
+
+### 1. Why a thin C/C++ shim instead of direct Python `ctypes`?
+`llama.cpp` evolves rapidly; C structs like `llama_model_params`, `llama_context_params`, `llama_batch`, and `mtmd_context_params` change frequently. Mirroring those structs manually in Python `ctypes.Structure` leads to silent memory corruption or crashes whenever upstream adds a field, and cross-OS alignment is brittle. `duplex.cpp` compiles directly against `llama.h` / `mtmd.h` and exports only an opaque handle (`duplex_kv_handle *`) and primitive types.
+
+### 2. Why direct in-process KV control instead of `llama-server` (HTTP)?
+Standard OpenAI-compatible HTTP endpoints cannot perform low-latency full-duplex KV operations:
+- Incrementally appending 240ms–400ms audio chunks into a live KV cache
+- Running a 1-step logit probe per chunk and immediately rolling back the probe token
+- Instant KV rollback and steering on mid-speech user interruptions (HOLD / YIELD / STEER)
+
+### 3. Why unify Streaming and Re-encode behind one API?
+Encapsulating PCM accumulation and rollback-reencode inside the C++ shim keeps high-level turn-taking and dialogue logic completely model-agnostic across both causal and non-causal audio encoders.
+
+### 4. Why a separate repository?
+- Keeps `duplex.cpp` a minimal, focused C++ codebase (1 header + 1 source file, ~650 LOC)
+- Decouples `llama.cpp` version tracking and native CI/binary builds from host applications
+- Reusable from Python, Rust, Go, C#, or C++ via standard C FFI
+
+---
+
+## Usage
+
+### Minimal Python (`ctypes`) Example
+
+```python
+import ctypes
+import os
+
+llama_dir = r"C:\path\to\llama-rocm"
+shim_path = r"D:\path\to\duplex.cpp\build\duplex.dll"
+if os.name == "nt":
+    os.add_dll_directory(llama_dir)
+    os.add_dll_directory(os.path.dirname(shim_path))
+
+lib = ctypes.CDLL(shim_path)
+
+# 1. Verify ABI version
+lib.duplex_kv_api_version.restype = ctypes.c_int32
+assert lib.duplex_kv_api_version() == 1
+
+# 2. Create handle (load GGUF model + mmproj)
+lib.duplex_kv_create.argtypes = [
+    ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+    ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+    ctypes.c_int32, ctypes.c_int32,
+    ctypes.c_char_p, ctypes.c_int32,
+]
+lib.duplex_kv_create.restype = ctypes.c_void_p
+
+err = ctypes.create_string_buffer(512)
+h = lib.duplex_kv_create(
+    b"path/to/gemma4-e4b.gguf",
+    b"path/to/mmproj-gemma4-e4b.gguf",
+    llama_dir.encode("utf-8"),
+    6144,  # n_ctx
+    2,     # n_seq_max (seq_id=0: dialogue, seq_id=1: overlap monitor)
+    99,    # n_gpu_layers
+    1,     # swa_full (recommended = 1 for reliable partial KV rollback)
+    0,     # verbose
+    err,
+    len(err),
+)
+if not h:
+    raise RuntimeError(err.value.decode("utf-8", "replace"))
+
+# 3. Begin audio turn -> push 240ms PCM chunks -> end turn
+lib.duplex_kv_audio_begin.argtypes = [
+    ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_char_p
+]
+lib.duplex_kv_audio_begin.restype = ctypes.c_int32
+
+lib.duplex_kv_audio_push_and_sync.argtypes = [
+    ctypes.c_void_p, ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_float), ctypes.c_int32,
+    ctypes.c_int32, ctypes.POINTER(ctypes.c_int32),
+]
+lib.duplex_kv_audio_push_and_sync.restype = ctypes.c_int32
+
+pos = lib.duplex_kv_audio_begin(h, 0, 0, 240, b"")
+n_rows = ctypes.c_int32(0)
+pcm_chunk = (ctypes.c_float * 3840)()  # 16kHz * 0.24s = 3840 samples
+pos = lib.duplex_kv_audio_push_and_sync(h, 0, pcm_chunk, 3840, pos, ctypes.byref(n_rows))
+
+# 4. Cleanup
+lib.duplex_kv_audio_end(h, 0)
+lib.duplex_kv_destroy(h)
+```
+
+### Minimal C / C++ Example
+
+```c
+#include "duplex.h"
+#include <stdio.h>
+
+int main(void) {
+    char err[512] = {0};
+    duplex_kv_handle * h = duplex_kv_create(
+        "gemma4-e4b.gguf",
+        "mmproj-gemma4-e4b.gguf",
+        "./llama-bin",
+        6144, 2, 99, 1, 0,
+        err, sizeof(err));
+    if (!h) {
+        fprintf(stderr, "create failed: %s\n", err);
+        return 1;
+    }
+
+    printf("sr=%d stream=%d partial_rollback=%d snapshot=%d\n",
+        duplex_kv_get_sample_rate(h),
+        duplex_kv_supports_audio_stream(h),
+        duplex_kv_supports_partial_rollback(h),
+        duplex_kv_supports_state_snapshot(h));
+
+    duplex_kv_destroy(h);
+    return 0;
+}
+```
+
+---
+
+## C API Overview
+
+See [include/duplex.h](include/duplex.h) for full declarations.
+
+| Category | Functions |
+|---|---|
+| **ABI Version** | `duplex_kv_api_version` |
+| **Lifecycle** | `duplex_kv_create`, `duplex_kv_destroy` |
+| **Capabilities / GGUF** | `duplex_kv_get_sample_rate`, `duplex_kv_supports_audio_stream`, `duplex_kv_supports_seq_remove`, `duplex_kv_supports_partial_rollback`, `duplex_kv_supports_state_snapshot`, `duplex_kv_get_n_vocab`, `duplex_kv_get_n_embd`, `duplex_kv_get_meta_str`, `duplex_kv_get_default_media_marker` |
+| **Tokenization** | `duplex_kv_tokenize`, `duplex_kv_token_to_piece`, `duplex_kv_is_eog` |
+| **KV / Snapshots** | `duplex_kv_memory_clear`, `duplex_kv_seq_rm`, `duplex_kv_state_seq_size`, `duplex_kv_state_seq_save`, `duplex_kv_state_seq_load` |
+| **Decode / Sampling** | `duplex_kv_decode_tokens`, `duplex_kv_get_logits_subset`, `duplex_kv_sample_next` |
+| **Audio Turn** | `duplex_kv_audio_begin`, `duplex_kv_audio_push_and_sync`, `duplex_kv_audio_end` |
+
+---
+
+## Building
+
+### Prerequisites
+- C++17 compiler (Windows: Visual Studio 2022+ / MSVC; Linux: GCC / Clang; macOS: Apple Clang)
+- CMake 3.18+ (Ninja recommended)
+- `llama.cpp` headers (`include/`, `ggml/include/`, `tools/mtmd/`) and shared libraries from the **exact same commit**
+
+### Windows (against prebuilt `llama.cpp` release DLLs)
+
+1. **Fetch matching `llama.cpp` headers (sparse checkout)**
+   ```powershell
+   git init third_party/llama.cpp
+   git -C third_party/llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git
+   git -C third_party/llama.cpp config core.sparseCheckout true
+   Set-Content third_party/llama.cpp/.git/info/sparse-checkout -Value @("include/", "ggml/include/", "tools/mtmd/")
+   git -C third_party/llama.cpp fetch --depth 1 --filter=blob:none origin <FULL_COMMIT_SHA>
+   git -C third_party/llama.cpp checkout FETCH_HEAD
+   ```
+
+2. **Generate MSVC `.lib` import libraries from DLLs**
+   ```powershell
+   .\scripts\gen_import_libs.ps1 `
+     -DllDir "C:\path\to\llama-prebuilt" `
+     -OutDir ".\build\import_libs"
+   ```
+
+3. **Configure & build from a Visual Studio Developer Prompt (x64)**
+   ```powershell
+   cmake -S . -B build -G Ninja `
+     -DCMAKE_BUILD_TYPE=Release `
+     -DLLAMA_CPP_DIR=".\third_party\llama.cpp" `
+     -DLLAMA_BUILD_DIR=".\build\import_libs"
+
+   cmake --build build
+   ```
+
+This produces `build/duplex.dll`.
+
+### Linux / macOS (against a local `llama.cpp` build)
+
+```bash
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DLLAMA_CPP_DIR="/path/to/llama.cpp" \
+  -DLLAMA_BUILD_DIR="/path/to/llama.cpp/build"
+
+cmake --build build
+```
+
+This produces `build/libduplex.so` (Linux) or `build/libduplex.dylib` (macOS).
+
+---
+
+## Usage Notes & Caveats
+
+1. **Match `llama.cpp` headers and runtime binaries**: Always compile against headers from the same `llama.cpp` commit as your runtime `llama`/`mtmd`/`ggml` libraries, and rebuild whenever upgrading `llama.cpp`.
+2. **Windows OpenMP runtime conflict (`OMP: Error #15`)**: Loading `numpy`/`PyTorch` (`libiomp5md.dll`) and `llama.cpp` (`libomp.dll`) in the same Python process on Windows can abort with `OMP: Error #15`. Run the inference server in a separate stdlib-only process, or set `KMP_DUPLICATE_LIB_OK=TRUE` before startup.
+3. **Thread safety**: A `duplex_kv_handle *` instance is **not** thread-safe; serialize calls with an external mutex if shared across threads.
+4. **SWA models & `swa_full`**: For Sliding Window Attention models (e.g., Gemma 4), pass `swa_full = 1` to `duplex_kv_create` so partial KV rollback works reliably.
+5. **Non-streaming audio models (Mode 2) cost**: Because Mode 2 re-encodes accumulated utterance audio on each sync, use a larger `step_ms` (e.g., `480`–`640 ms`) to keep latency bounded.
+6. **Models & runtime libraries are not bundled**: GGUF models, `mmproj` weights, and `llama.cpp` backend DLLs/SOs must be supplied separately at runtime.
+
+---
+
+## References & Related Projects
+
+- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** — Core GGUF inference engine and `mtmd` multimodal audio encoder foundation that `duplex.cpp` builds upon.
+- **[whisper.cpp](https://github.com/ggml-org/whisper.cpp)** / **[speech.cpp](https://github.com/ggml-org/speech.cpp)** — High-performance native ASR and TTS projects in the ggml ecosystem.
+- **[Moshi (Kyutai Labs)](https://github.com/kyutai-labs/moshi)** — Pioneering end-to-end full-duplex spoken dialogue model and runtime.
+- **[MiniCPM-o](https://github.com/OpenBMB/MiniCPM-o)** / **[Qwen2.5-Omni](https://github.com/QwenLM/Qwen2.5-Omni)** — Notable omni-modal LLMs supporting real-time audio interaction.
+- **[Voice Activity Projection (VAP)](https://github.com/ErikEkstedt/VoiceActivityProjection)** — Foundational work on real-time turn-taking and backchannel timing prediction.

@@ -1,0 +1,22 @@
+# Build artifacts
+build/
+out/
+*.dll
+*.so
+*.dylib
+*.lib
+*.exp
+*.def
+*.pdb
+*.obj
+*.o
+
+# Local dependencies
+third_party/
+.cache/
+
+# IDE / OS
+.vscode/
+.vs/
+.DS_Store
+Thumbs.db
