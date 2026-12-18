@@ -609,6 +609,7 @@ DUPLEX_KV_API int32_t duplex_kv_audio_push_and_sync(
 
     mtmd_input_text inp = {};
     inp.text = prompt_with_marker.c_str();
+    inp.text_len = prompt_with_marker.size();
     inp.add_special = false;
     inp.parse_special = true;
 
