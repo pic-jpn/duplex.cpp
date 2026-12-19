@@ -42,6 +42,13 @@ struct AudioSeqState {
     size_t last_encoded_samples = 0;
 };
 
+struct TextSeqState {
+    bool active = false;
+    int32_t start_pos = 0;
+    int32_t body_start_pos = 0;
+    std::vector<int32_t> tokens;
+};
+
 } // namespace
 
 struct duplex_kv_handle {
@@ -51,6 +58,7 @@ struct duplex_kv_handle {
     llama_memory_t mem = nullptr;
     mtmd_context * mctx = nullptr;
 
+    int32_t input_mode = DUPLEX_KV_INPUT_TEXT_ONLY;
     int32_t sample_rate = 16000;
     bool support_stream = false;
     bool support_seq_remove = false;
@@ -64,6 +72,7 @@ struct duplex_kv_handle {
     uint32_t sampler_seed = 0;
 
     std::unordered_map<int32_t, AudioSeqState> audio_states;
+    std::unordered_map<int32_t, TextSeqState> text_states;
 };
 
 static int32_t decode_tokens_internal(
@@ -170,8 +179,8 @@ DUPLEX_KV_API duplex_kv_handle * duplex_kv_create(
     int32_t verbose,
     char * err_buf,
     int32_t err_buf_len) {
-    if (!model_path || !mmproj_path) {
-        set_err(err_buf, err_buf_len, "model_path and mmproj_path are required");
+    if (!model_path || model_path[0] == '\0') {
+        set_err(err_buf, err_buf_len, "model_path is required");
         return nullptr;
     }
 
@@ -240,22 +249,37 @@ DUPLEX_KV_API duplex_kv_handle * duplex_kv_create(
         llama_memory_clear(h->mem, true);
     }
 
-    mtmd_context_params mcparams = mtmd_context_params_default();
-    mcparams.use_gpu = true;
-    mcparams.warmup = true;
-    mcparams.print_timings = false;
-    h->mctx = mtmd_init_from_file(mmproj_path, h->model, mcparams);
-    if (!h->mctx) {
-        set_err(err_buf, err_buf_len, std::string("Failed to load mmproj: ") + mmproj_path);
-        duplex_kv_destroy(h);
-        return nullptr;
-    }
+    if (mmproj_path && mmproj_path[0] != '\0') {
+        mtmd_context_params mcparams = mtmd_context_params_default();
+        mcparams.use_gpu = true;
+        mcparams.warmup = true;
+        mcparams.print_timings = false;
+        h->mctx = mtmd_init_from_file(mmproj_path, h->model, mcparams);
+        if (!h->mctx) {
+            set_err(err_buf, err_buf_len, std::string("Failed to load mmproj: ") + mmproj_path);
+            duplex_kv_destroy(h);
+            return nullptr;
+        }
 
-    h->sample_rate = mtmd_get_audio_sample_rate(h->mctx);
-    if (h->sample_rate <= 0) {
+        if (mtmd_support_audio(h->mctx)) {
+            h->sample_rate = mtmd_get_audio_sample_rate(h->mctx);
+            if (h->sample_rate <= 0) {
+                h->sample_rate = 16000;
+            }
+            h->support_stream = mtmd_support_audio_stream(h->mctx);
+            h->input_mode = h->support_stream ? DUPLEX_KV_INPUT_AUDIO_STREAM : DUPLEX_KV_INPUT_AUDIO_BATCH;
+        } else {
+            // Vision-only or non-audio mmproj: fall back cleanly to TEXT_ONLY mode
+            h->sample_rate = 16000;
+            h->support_stream = false;
+            h->input_mode = DUPLEX_KV_INPUT_TEXT_ONLY;
+        }
+    } else {
+        h->mctx = nullptr;
         h->sample_rate = 16000;
+        h->support_stream = false;
+        h->input_mode = DUPLEX_KV_INPUT_TEXT_ONLY;
     }
-    h->support_stream = mtmd_support_audio_stream(h->mctx);
 
     return h;
 }
@@ -268,6 +292,7 @@ DUPLEX_KV_API void duplex_kv_destroy(duplex_kv_handle * h) {
         free_audio_seq(kv.second);
     }
     h->audio_states.clear();
+    h->text_states.clear();
     if (h->sampler) {
         llama_sampler_free(h->sampler);
         h->sampler = nullptr;
@@ -285,6 +310,10 @@ DUPLEX_KV_API void duplex_kv_destroy(duplex_kv_handle * h) {
         h->model = nullptr;
     }
     delete h;
+}
+
+DUPLEX_KV_API int32_t duplex_kv_get_input_mode(duplex_kv_handle * h) {
+    return h ? h->input_mode : DUPLEX_KV_INPUT_TEXT_ONLY;
 }
 
 DUPLEX_KV_API int32_t duplex_kv_get_sample_rate(duplex_kv_handle * h) {
@@ -651,6 +680,166 @@ DUPLEX_KV_API void duplex_kv_audio_end(duplex_kv_handle * h, int32_t seq_id) {
     auto it = h->audio_states.find(seq_id);
     if (it != h->audio_states.end()) {
         free_audio_seq(it->second);
+    }
+}
+
+DUPLEX_KV_API int32_t duplex_kv_text_begin(
+    duplex_kv_handle * h,
+    int32_t seq_id,
+    int32_t start_pos,
+    const char * text_open_prefix) {
+    if (!h || !h->ctx || !h->vocab) {
+        return -1;
+    }
+    TextSeqState & st = h->text_states[seq_id];
+    st.active = true;
+    st.start_pos = start_pos;
+    st.body_start_pos = start_pos;
+    st.tokens.clear();
+
+    int32_t cur_pos = start_pos;
+    if (text_open_prefix && text_open_prefix[0] != '\0') {
+        const size_t plen = std::strlen(text_open_prefix);
+        std::vector<int32_t> toks(plen + 16);
+        int32_t n = duplex_kv_tokenize(
+            h,
+            text_open_prefix,
+            static_cast<int32_t>(plen),
+            toks.data(),
+            static_cast<int32_t>(toks.size()),
+            0,
+            1);
+        if (n < 0) {
+            toks.resize(static_cast<size_t>(-n + 4));
+            n = duplex_kv_tokenize(
+                h,
+                text_open_prefix,
+                static_cast<int32_t>(plen),
+                toks.data(),
+                static_cast<int32_t>(toks.size()),
+                0,
+                1);
+        }
+        if (n > 0) {
+            cur_pos = decode_tokens_internal(h, toks.data(), n, cur_pos, seq_id, false);
+            if (cur_pos < 0) {
+                st.active = false;
+                return -2;
+            }
+        }
+    }
+    st.body_start_pos = cur_pos;
+    return cur_pos;
+}
+
+DUPLEX_KV_API int32_t duplex_kv_text_sync(
+    duplex_kv_handle * h,
+    int32_t seq_id,
+    const char * utf8_text,
+    int32_t text_len,
+    int32_t current_pos,
+    int32_t * out_n_reused,
+    int32_t * out_n_decoded) {
+    if (out_n_reused) {
+        *out_n_reused = 0;
+    }
+    if (out_n_decoded) {
+        *out_n_decoded = 0;
+    }
+    if (!h || !h->ctx || !h->vocab || !h->mem) {
+        return -1;
+    }
+    auto it = h->text_states.find(seq_id);
+    if (it == h->text_states.end() || !it->second.active) {
+        return -2;
+    }
+    TextSeqState & st = it->second;
+
+    std::vector<int32_t> new_tokens;
+    if (utf8_text && text_len != 0) {
+        const int32_t actual_len = (text_len > 0) ? text_len : static_cast<int32_t>(std::strlen(utf8_text));
+        if (actual_len > 0) {
+            new_tokens.resize(static_cast<size_t>(actual_len) + 16);
+            int32_t n = duplex_kv_tokenize(
+                h,
+                utf8_text,
+                actual_len,
+                new_tokens.data(),
+                static_cast<int32_t>(new_tokens.size()),
+                0,
+                0); // parse_special=false so user ASR text never injects control tokens
+            if (n < 0) {
+                new_tokens.resize(static_cast<size_t>(-n + 4));
+                n = duplex_kv_tokenize(
+                    h,
+                    utf8_text,
+                    actual_len,
+                    new_tokens.data(),
+                    static_cast<int32_t>(new_tokens.size()),
+                    0,
+                    0);
+            }
+            if (n < 0) {
+                return -3;
+            }
+            new_tokens.resize(static_cast<size_t>(n));
+        }
+    }
+
+    // Compute Longest Common Prefix (LCP) between previously decoded tokens and new_tokens
+    const size_t max_common = std::min(st.tokens.size(), new_tokens.size());
+    size_t lcp = 0;
+    while (lcp < max_common && st.tokens[lcp] == new_tokens[lcp]) {
+        ++lcp;
+    }
+
+    const int32_t keep_end_pos = st.body_start_pos + static_cast<int32_t>(lcp);
+    if (out_n_reused) {
+        *out_n_reused = static_cast<int32_t>(lcp);
+    }
+
+    // Fast path: nothing changed and KV position already matches
+    if (lcp == st.tokens.size() && lcp == new_tokens.size() && current_pos == keep_end_pos) {
+        return current_pos;
+    }
+
+    // Roll back only the diverged suffix (or any trailing probe tokens beyond keep_end_pos)
+    if (current_pos > keep_end_pos) {
+        if (!llama_memory_seq_rm(h->mem, static_cast<llama_seq_id>(seq_id), keep_end_pos, -1)) {
+            return -4;
+        }
+    }
+
+    int32_t new_pos = keep_end_pos;
+    const int32_t n_tail = static_cast<int32_t>(new_tokens.size() - lcp);
+    if (n_tail > 0) {
+        new_pos = decode_tokens_internal(
+            h,
+            new_tokens.data() + lcp,
+            n_tail,
+            keep_end_pos,
+            seq_id,
+            false);
+        if (new_pos < 0) {
+            return -5;
+        }
+    }
+
+    st.tokens = std::move(new_tokens);
+    if (out_n_decoded) {
+        *out_n_decoded = n_tail;
+    }
+    return new_pos;
+}
+
+DUPLEX_KV_API void duplex_kv_text_end(duplex_kv_handle * h, int32_t seq_id) {
+    if (!h) {
+        return;
+    }
+    auto it = h->text_states.find(seq_id);
+    if (it != h->text_states.end()) {
+        it->second.tokens.clear();
+        it->second.active = false;
     }
 }
 

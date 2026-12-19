@@ -98,17 +98,17 @@ flowchart LR
     end
 ```
 
-### 4. 2 モード音声入力の自動切替
+### 4. 3 モード入力の自動切替（ケーパビリティ判定）
 
-`duplex_kv_audio_push_and_sync` はモデルの `mtmd_support_audio_stream()` に応じて内部動作を自動切替します。上位アプリはどちらのモデルでも同じ API で呼び出せます。
+`duplex_kv_create()` はモデル名をハードコードせず、`mmproj_path` の有無と `mtmd_support_audio()` / `mtmd_support_audio_stream()` の実測結果から `duplex_kv_get_input_mode()` を自動決定します。
 
-| 項目 | Mode 1: Stateful Streaming | Mode 2: Re-encode Fallback |
-|---|---|---|
-| **対象モデル例** | Gemma 4（Causal Streaming Encoder） | Qwen-Omni / Ultravox（Non-Causal Encoder） |
-| **内部動作** | `mtmd_audio_stream_push/step` で差分埋め込み行のみ KV 追記 | `seq_id` ごとに PCM 蓄積 → `seq_rm(start_pos)` → 再エンコード |
-| **計算量** | チャンクあたり一定（$O(1)$） | 発話長に応じて増加（$O(T)$） |
-| **推奨 `step_ms`** | `240 ms` 〜 `400 ms` | `480 ms` 〜 `640 ms` |
+| モード (`duplex_kv_input_mode`) | 判定条件 | 対象モデル例 | KV 同期 API |
+|---|---|---|---|
+| **`DUPLEX_KV_INPUT_AUDIO_STREAM` (2)** | `mmproj` あり ＆ 音声対応 ＆ Streaming 可 | Gemma 4 E4B（Causal Streaming Encoder） | `duplex_kv_audio_*`（差分埋め込み追記 / $O(1)$） |
+| **`DUPLEX_KV_INPUT_AUDIO_BATCH` (1)** | `mmproj` あり ＆ 音声対応 ＆ 非 Streaming | Qwen-Omni / Ultravox（Non-Causal Encoder） | `duplex_kv_audio_*`（PCM 蓄積＋再エンコード） |
+| **`DUPLEX_KV_INPUT_TEXT_ONLY` (0)** | `mmproj` なし、または音声非対応 `mmproj` | **任意のテキスト GGUF LLM**（Gemma 4 12B / Qwen3 8B / Llama 等） | `duplex_kv_text_*`（Streaming ASR 仮認識の **LCP 最長共通プレフィックス差分ロールバック＋追記**） |
 
+※`duplex_kv_text_begin / duplex_kv_text_sync / duplex_kv_text_end` は、外部の Streaming ASR から届く仮認識テキストを `parse_special=false` でトークナイズし、前回書き込んだトークン列との最長共通プレフィックス（LCP）を算出して変化した末尾以降だけを `seq_rm` で巻き戻して追記します。
 ※初期化時にはダミー 2 トークンを実際にデコードし、`seq_remove` / `partial_rollback` / `state_snapshot` の 3 能力を実機判定してキャッシュをクリアします。
 
 ---

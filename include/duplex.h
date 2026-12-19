@@ -19,6 +19,12 @@ extern "C" {
 
 #define DUPLEX_KV_SHIM_API_VERSION 1
 
+typedef enum duplex_kv_input_mode {
+    DUPLEX_KV_INPUT_TEXT_ONLY    = 0,
+    DUPLEX_KV_INPUT_AUDIO_BATCH  = 1,
+    DUPLEX_KV_INPUT_AUDIO_STREAM = 2
+} duplex_kv_input_mode;
+
 typedef struct duplex_kv_handle duplex_kv_handle;
 
 /* ABI version check */
@@ -40,6 +46,7 @@ DUPLEX_KV_API duplex_kv_handle * duplex_kv_create(
 DUPLEX_KV_API void duplex_kv_destroy(duplex_kv_handle * h);
 
 /* Capabilities & GGUF metadata */
+DUPLEX_KV_API int32_t duplex_kv_get_input_mode(duplex_kv_handle * h);
 DUPLEX_KV_API int32_t duplex_kv_get_sample_rate(duplex_kv_handle * h);
 DUPLEX_KV_API int32_t duplex_kv_supports_audio_stream(duplex_kv_handle * h);
 DUPLEX_KV_API int32_t duplex_kv_supports_seq_remove(duplex_kv_handle * h);
@@ -131,6 +138,32 @@ DUPLEX_KV_API int32_t duplex_kv_audio_push_and_sync(
     int32_t * out_n_rows);
 
 DUPLEX_KV_API void duplex_kv_audio_end(duplex_kv_handle * h, int32_t seq_id);
+
+/*
+ * Incremental Text Turn API (for TEXT_ONLY mode / Streaming ASR -> Text KV):
+ *   - duplex_kv_text_begin: writes text_open_prefix at start_pos and marks body_start_pos
+ *   - duplex_kv_text_sync : tokenizes latest partial/final ASR text (parse_special=false),
+ *                           computes Longest Common Prefix (LCP) against prior tokens,
+ *                           rolls back only the diverged suffix via seq_rm, and decodes
+ *                           only the new suffix tokens.
+ *   - duplex_kv_text_end  : releases per-seq text tracking state.
+ */
+DUPLEX_KV_API int32_t duplex_kv_text_begin(
+    duplex_kv_handle * h,
+    int32_t seq_id,
+    int32_t start_pos,
+    const char * text_open_prefix);
+
+DUPLEX_KV_API int32_t duplex_kv_text_sync(
+    duplex_kv_handle * h,
+    int32_t seq_id,
+    const char * utf8_text,
+    int32_t text_len,
+    int32_t current_pos,
+    int32_t * out_n_reused,
+    int32_t * out_n_decoded);
+
+DUPLEX_KV_API void duplex_kv_text_end(duplex_kv_handle * h, int32_t seq_id);
 
 #ifdef __cplusplus
 }

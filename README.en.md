@@ -98,17 +98,17 @@ flowchart LR
     end
 ```
 
-### 4. Automatic Dual-Mode Audio Ingestion
+### 4. Automatic 3-Mode Input Detection (Capability-Driven)
 
-`duplex_kv_audio_push_and_sync` automatically switches between two internal modes based on `mtmd_support_audio_stream()`, keeping host application code completely uniform:
+Without hardcoding model names, `duplex_kv_create()` inspects whether `mmproj_path` was supplied along with `mtmd_support_audio()` / `mtmd_support_audio_stream()`, exposing the resolved mode via `duplex_kv_get_input_mode()`:
 
-| Aspect | Mode 1: Stateful Streaming | Mode 2: Re-encode Fallback |
-|---|---|---|
-| **Example Models** | Gemma 4 (Causal Streaming Encoder) | Qwen-Omni / Ultravox (Non-Causal Encoder) |
-| **Internal Behavior** | `mtmd_audio_stream_push/step` appends only new embedding rows | Accumulates PCM per `seq_id` -> `seq_rm(start_pos)` -> re-encodes |
-| **Per-Chunk Cost** | Constant ($O(1)$) | Grows with utterance length ($O(T)$) |
-| **Recommended `step_ms`** | `240 ms` – `400 ms` | `480 ms` – `640 ms` |
+| Mode (`duplex_kv_input_mode`) | Detection Rule | Example Models | KV Sync API |
+|---|---|---|---|
+| **`DUPLEX_KV_INPUT_AUDIO_STREAM` (2)** | Audio `mmproj` + streaming supported | Gemma 4 E4B (Causal Streaming Encoder) | `duplex_kv_audio_*` (incremental embeddings / $O(1)$) |
+| **`DUPLEX_KV_INPUT_AUDIO_BATCH` (1)** | Audio `mmproj` + non-streaming | Qwen-Omni / Ultravox (Non-Causal Encoder) | `duplex_kv_audio_*` (PCM accumulate + re-encode) |
+| **`DUPLEX_KV_INPUT_TEXT_ONLY` (0)** | No `mmproj` or non-audio `mmproj` | **Any text-only GGUF LLM** (Gemma 4 12B, Qwen3 8B, Llama, etc.) | `duplex_kv_text_*` (**LCP Longest Common Prefix diff rollback + append** from external Streaming ASR) |
 
+`duplex_kv_text_begin / duplex_kv_text_sync / duplex_kv_text_end` tokenizes each partial ASR hypothesis with `parse_special=false`, computes the Longest Common Prefix (LCP) against the prior turn tokens, rolls back only the diverged suffix via `seq_rm`, and decodes only the new tail tokens.
 On initialization (`duplex_kv_create`), the shim also decodes 2 dummy tokens to empirically probe `seq_remove`, `partial_rollback`, and `state_snapshot` support before clearing the cache.
 
 ---
