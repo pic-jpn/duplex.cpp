@@ -25,12 +25,12 @@ flowchart TB
 
     subgraph Shim["duplex.cpp (duplex.dll / libduplex.so / libduplex.dylib)"]
         S1["Stable C ABI (include/duplex.h)"]
-        S2["Audio Turn Manager (Streaming / Re-encode Switch)"]
+        S2["Turn Input Manager (Audio Stream / Audio Batch / Text LCP)"]
         S3["KV Rollback, Logit Probe & Sampler"]
     end
 
     subgraph Engine["llama.cpp + mtmd (ROCm / CUDA / Vulkan / Metal / CPU)"]
-        E1["mtmd Audio Encoder"]
+        E1["mtmd Audio Encoder (audio modes)"]
         E2["llama_context (KV Cache / Inference)"]
     end
 
@@ -42,27 +42,37 @@ flowchart TB
 
 ### 2. 240ms Chunk Execution Sequence
 
-During user speech, `duplex.cpp` executes the following cycle every 240ms–400ms (~50 ms/step probe latency and ~40 ms LLM TTFT measured on Gemma 4 E4B / ROCm):
+During user speech, `duplex.cpp` executes the following cycle every 240ms–400ms—incrementally syncing either audio embeddings or Streaming ASR partial text (via LCP diff rollback), running a 1-step logit probe, and rolling back the probe (~50 ms/step probe latency and ~40 ms LLM TTFT measured on Gemma 4 E4B / ROCm):
 
 ```mermaid
 sequenceDiagram
     participant Mic as Microphone (240ms PCM)
-    participant App as Host App
+    participant App as Host App (+ External ASR)
     participant Shim as duplex.cpp
     participant KV as llama.cpp KV Cache
 
-    App->>Shim: duplex_kv_audio_begin(seq_id=0, start_pos, step_ms=240)
+    alt Audio Modes (AUDIO_STREAM / AUDIO_BATCH)
+        App->>Shim: duplex_kv_audio_begin(seq_id=0, start_pos, step_ms=240)
+    else Text Mode (TEXT_ONLY)
+        App->>Shim: duplex_kv_text_begin(seq_id=0, start_pos, text_open_prefix)
+    end
+
     loop Every 240ms chunk (while user speaks)
         Mic->>App: PCM float32 chunk
-        App->>Shim: duplex_kv_audio_push_and_sync(pcm)
-        alt Mode 1: Streaming Audio Encoder (e.g. Gemma 4)
+        alt AUDIO_STREAM (2): Streaming Audio Encoder (e.g. Gemma 4 E4B)
+            App->>Shim: duplex_kv_audio_push_and_sync(pcm)
             Shim->>KV: Append only new audio embedding rows to KV tail
-        else Mode 2: Non-Causal Encoder (e.g. Qwen-Omni)
+        else AUDIO_BATCH (1): Non-Causal Encoder (e.g. Qwen-Omni)
+            App->>Shim: duplex_kv_audio_push_and_sync(pcm)
             Shim->>KV: seq_rm(start_pos..-1) -> re-encode accumulated PCM
+        else TEXT_ONLY (0): Text-Only LLM + External Streaming ASR (e.g. Gemma 4 12B / Qwen3)
+            Note over App: Update partial transcript via external Streaming ASR
+            App->>Shim: duplex_kv_text_sync(partial_asr_text)
+            Shim->>KV: seq_rm diverged suffix after LCP -> decode only new tail tokens
         end
         Shim-->>App: updated kv_pos
 
-        Note over App,KV: Turn-Taking Decision (Logit Probe)
+        Note over App,KV: Turn-Taking Decision (Logit Probe / shared across all 3 modes)
         App->>Shim: duplex_kv_decode_tokens(probe_tokens, start_pos=kv_pos, need_last_logit=1)
         Shim->>KV: Evaluate temporary probe tokens
         App->>Shim: duplex_kv_get_logits_subset([WAIT, BC, SPEAK, INT])
@@ -71,8 +81,12 @@ sequenceDiagram
         Shim->>KV: Roll back probe tokens immediately
     end
 
-    Note over App,KV: SPEAK triggered -> close audio turn & generate reply
-    App->>Shim: duplex_kv_audio_end(seq_id=0)
+    Note over App,KV: SPEAK triggered -> close input turn & generate reply
+    alt Audio Modes (AUDIO_STREAM / AUDIO_BATCH)
+        App->>Shim: duplex_kv_audio_end(seq_id=0)
+    else Text Mode (TEXT_ONLY)
+        App->>Shim: duplex_kv_text_end(seq_id=0)
+    end
     App->>Shim: duplex_kv_decode_tokens(turn_close_tokens, need_last_logit=1)
     loop Token generation (until EOG)
         App->>Shim: duplex_kv_sample_next(temp, top_k, seed)
@@ -89,12 +103,12 @@ Initializing with `n_seq_max >= 2` lets a single model context maintain two inde
 flowchart LR
     subgraph Seq0["seq_id = 0 : Main Dialogue KV"]
         direction LR
-        P0["System Prompt"] --> U0["User Audio Embeddings (appended)"] --> R0["Assistant Reply Tokens"]
+        P0["System Prompt"] --> U0["User Audio Embeddings / ASR Text (appended)"] --> R0["Assistant Reply Tokens"]
     end
 
     subgraph Seq1["seq_id = 1 : Overlap / Barge-in Monitor KV"]
         direction LR
-        P1["Overlap Judge Prompt"] --> U1["Overlapping User Audio"] --> J1["CONTINUE / HOLD / YIELD / STEER"]
+        P1["Overlap Judge Prompt"] --> U1["Overlapping User Audio / ASR Text"] --> J1["CONTINUE / HOLD / YIELD / STEER"]
     end
 ```
 
@@ -242,11 +256,12 @@ See [include/duplex.h](include/duplex.h) for full declarations.
 |---|---|
 | **ABI Version** | `duplex_kv_api_version` |
 | **Lifecycle** | `duplex_kv_create`, `duplex_kv_destroy` |
-| **Capabilities / GGUF** | `duplex_kv_get_sample_rate`, `duplex_kv_supports_audio_stream`, `duplex_kv_supports_seq_remove`, `duplex_kv_supports_partial_rollback`, `duplex_kv_supports_state_snapshot`, `duplex_kv_get_n_vocab`, `duplex_kv_get_n_embd`, `duplex_kv_get_meta_str`, `duplex_kv_get_default_media_marker` |
+| **Capabilities / GGUF** | `duplex_kv_get_input_mode`, `duplex_kv_get_sample_rate`, `duplex_kv_supports_audio_stream`, `duplex_kv_supports_seq_remove`, `duplex_kv_supports_partial_rollback`, `duplex_kv_supports_state_snapshot`, `duplex_kv_get_n_vocab`, `duplex_kv_get_n_embd`, `duplex_kv_get_meta_str`, `duplex_kv_get_default_media_marker` |
 | **Tokenization** | `duplex_kv_tokenize`, `duplex_kv_token_to_piece`, `duplex_kv_is_eog` |
 | **KV / Snapshots** | `duplex_kv_memory_clear`, `duplex_kv_seq_rm`, `duplex_kv_state_seq_size`, `duplex_kv_state_seq_save`, `duplex_kv_state_seq_load` |
 | **Decode / Sampling** | `duplex_kv_decode_tokens`, `duplex_kv_get_logits_subset`, `duplex_kv_sample_next` |
 | **Audio Turn** | `duplex_kv_audio_begin`, `duplex_kv_audio_push_and_sync`, `duplex_kv_audio_end` |
+| **Text Turn (LCP Diff)** | `duplex_kv_text_begin`, `duplex_kv_text_sync`, `duplex_kv_text_end` |
 
 ---
 
@@ -317,7 +332,7 @@ This produces `build/libduplex.so` (Linux) or `build/libduplex.dylib` (macOS).
 ## References & Related Projects
 
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp)** — Core GGUF inference engine and `mtmd` multimodal audio encoder foundation that `duplex.cpp` builds upon.
-- **[whisper.cpp](https://github.com/ggml-org/whisper.cpp)** / **[speech.cpp](https://github.com/ggml-org/speech.cpp)** — High-performance native ASR and TTS projects in the ggml ecosystem.
+- **[whisper.cpp](https://github.com/ggml-org/whisper.cpp)** / **[speech.cpp](https://github.com/nyosegawa/speech.cpp)** — High-performance native ASR and TTS projects in the ggml ecosystem.
 - **[Moshi (Kyutai Labs)](https://github.com/kyutai-labs/moshi)** — Pioneering end-to-end full-duplex spoken dialogue model and runtime.
 - **[MiniCPM-o](https://github.com/OpenBMB/MiniCPM-o)** / **[Qwen2.5-Omni](https://github.com/QwenLM/Qwen2.5-Omni)** — Notable omni-modal LLMs supporting real-time audio interaction.
 - **[Voice Activity Projection (VAP)](https://github.com/ErikEkstedt/VoiceActivityProjection)** — Foundational work on real-time turn-taking and backchannel timing prediction.
