@@ -324,6 +324,10 @@ DUPLEX_KV_API int32_t duplex_kv_supports_audio_stream(duplex_kv_handle * h) {
     return (h && h->support_stream) ? 1 : 0;
 }
 
+DUPLEX_KV_API int32_t duplex_kv_supports_vision(duplex_kv_handle * h) {
+    return (h && h->mctx && mtmd_support_vision(h->mctx)) ? 1 : 0;
+}
+
 DUPLEX_KV_API int32_t duplex_kv_supports_seq_remove(duplex_kv_handle * h) {
     return (h && h->support_seq_remove) ? 1 : 0;
 }
@@ -515,6 +519,79 @@ DUPLEX_KV_API int32_t duplex_kv_sample_next(
     }
 
     return static_cast<int32_t>(llama_sampler_sample(h->sampler, h->ctx, -1));
+}
+
+DUPLEX_KV_API int32_t duplex_kv_image_rgb(
+    duplex_kv_handle * h,
+    int32_t seq_id,
+    int32_t current_pos,
+    const uint8_t * rgb,
+    int32_t width,
+    int32_t height) {
+    if (!h || !h->ctx || !rgb || seq_id < 0 || current_pos < 0 ||
+        static_cast<uint32_t>(seq_id) >= llama_n_seq_max(h->ctx) ||
+        static_cast<uint32_t>(current_pos) >= llama_n_ctx_seq(h->ctx)) {
+        return -1;
+    }
+    if (!duplex_kv_supports_vision(h)) {
+        return -2;
+    }
+    constexpr int32_t max_dim = 4096;
+    if (width <= 0 || height <= 0 || width > max_dim || height > max_dim) {
+        return -3;
+    }
+    // A later sync could roll back the image along with the tracked suffix.
+    const auto audio = h->audio_states.find(seq_id);
+    const auto text = h->text_states.find(seq_id);
+    if ((audio != h->audio_states.end() && audio->second.active) ||
+        (text != h->text_states.end() && text->second.active)) {
+        return -1;
+    }
+
+    try {
+        mtmd_input_text input = {};
+        input.text = mtmd_get_marker(h->mctx);
+        if (!input.text || !*input.text) {
+            return -4;
+        }
+        input.text_len = std::strlen(input.text);
+        input.parse_special = true;
+        mtmd::bitmap_ptr bitmap(mtmd_bitmap_init(width, height, rgb));
+        mtmd::input_chunks_ptr chunks(mtmd_input_chunks_init());
+        if (!bitmap || !chunks) {
+            return -4;
+        }
+        const mtmd_bitmap * bitmaps[] = {bitmap.get()};
+        if (mtmd_tokenize(h->mctx, chunks.get(), &input, bitmaps, 1) != 0) {
+            return -5;
+        }
+        bitmap.reset();
+
+        // M-RoPE can consume more KV slots than temporal positions.
+        const size_t remaining = llama_n_ctx_seq(h->ctx) - current_pos;
+        const size_t tokens = mtmd_helper_get_n_tokens(chunks.get());
+        const llama_pos positions = mtmd_helper_get_n_pos(chunks.get());
+        if (!tokens || tokens > remaining || positions <= 0 || static_cast<size_t>(positions) > remaining) {
+            return -6;
+        }
+        for (size_t i = 0; i < mtmd_input_chunks_size(chunks.get()); ++i) {
+            const auto * chunk = mtmd_input_chunks_get(chunks.get(), i);
+            if (mtmd_decode_use_non_causal(h->mctx, chunk) &&
+                mtmd_input_chunk_get_n_tokens(chunk) > llama_n_ubatch(h->ctx)) {
+                return -6;
+            }
+        }
+
+        llama_pos next = current_pos;
+        if (mtmd_helper_eval_chunks(h->mctx, h->ctx, chunks.get(), current_pos,
+                                    seq_id, llama_n_batch(h->ctx), false, &next) != 0 ||
+            next <= current_pos) {
+            return -7;
+        }
+        return next;
+    } catch (...) {
+        return -7;
+    }
 }
 
 DUPLEX_KV_API int32_t duplex_kv_audio_begin(

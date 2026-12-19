@@ -113,6 +113,18 @@ On initialization (`duplex_kv_create`), the shim also decodes 2 dummy tokens to 
 
 ---
 
+## Adding a still image to a conversation
+
+Vision support is independent of the three input modes. With a vision-only `mmproj`, `duplex_kv_get_input_mode()` returns `TEXT_ONLY` and `duplex_kv_supports_vision(h)` returns 1.
+
+1. Convert the image to packed RGB24 on the host (top row first, no row padding, 1–4096 pixels per side).
+2. If audio or text synchronization is active on this sequence, finish the last sync and call `duplex_kv_audio_end` or `duplex_kv_text_end`.
+3. Call `duplex_kv_image_rgb(h, seq_id, pos, rgb, width, height)` where the chat template expects an image. mtmd inserts the image markers. Use the returned position to decode the question or assistant prefix before sampling.
+
+Stop on a negative return value. Evaluation failure (`-7`) can leave partial writes, so restore or clear the affected sequence. The [SmolVLM smoke test](tests/image_rgb.c) sends red and blue images to separate sequences.
+
+---
+
 ## Design Rationale
 
 ### 1. Why a thin C/C++ shim instead of direct Python `ctypes`?
@@ -247,6 +259,7 @@ See [include/duplex.h](include/duplex.h) for full declarations.
 | **KV / Snapshots** | `duplex_kv_memory_clear`, `duplex_kv_seq_rm`, `duplex_kv_state_seq_size`, `duplex_kv_state_seq_save`, `duplex_kv_state_seq_load` |
 | **Decode / Sampling** | `duplex_kv_decode_tokens`, `duplex_kv_get_logits_subset`, `duplex_kv_sample_next` |
 | **Audio Turn** | `duplex_kv_audio_begin`, `duplex_kv_audio_push_and_sync`, `duplex_kv_audio_end` |
+| **Still image** | `duplex_kv_supports_vision`, `duplex_kv_image_rgb` |
 
 ---
 
