@@ -25,12 +25,12 @@ flowchart TB
 
     subgraph Shim["duplex.cpp (duplex.dll / libduplex.so / libduplex.dylib)"]
         S1["安定 C ABI (include/duplex.h)"]
-        S2["音声ターン管理 (Streaming / Re-encode 切替)"]
+        S2["ターン入力管理 (Audio Stream / Audio Batch / Text LCP)"]
         S3["KV ロールバック・Logit Probe・Sampler 管理"]
     end
 
     subgraph Engine["llama.cpp + mtmd (ROCm / CUDA / Vulkan / Metal / CPU)"]
-        E1["mtmd 音声エンコーダ"]
+        E1["mtmd 音声エンコーダ (音声モード時)"]
         E2["llama_context (KV Cache / 推論)"]
     end
 
@@ -42,27 +42,37 @@ flowchart TB
 
 ### 2. 240ms チャンクの内部処理シーケンス
 
-ユーザー発話中、`duplex.cpp` は 240ms〜400ms ごとに「音声埋め込みの KV 追記 → プローブ評価 → プローブのロールバック」を繰り返します。プローブ判定は **約 50ms/step**、発話確定後の **LLM TTFT は約 40ms** で動作します（Gemma 4 E4B / ROCm 実測）。
+ユーザー発話中、`duplex.cpp` は 240ms〜400ms ごとに「入力の KV 差分追記（音声埋め込み、または Streaming ASR 仮認識テキストの LCP 差分）→ プローブ評価 → プローブのロールバック」を繰り返します。プローブ判定は **約 50ms/step**、発話確定後の **LLM TTFT は約 40ms** で動作します（Gemma 4 E4B / ROCm 実測）。
 
 ```mermaid
 sequenceDiagram
     participant Mic as マイク入力 (240ms PCM)
-    participant App as 上位アプリ
+    participant App as 上位アプリ (+ 外部 ASR)
     participant Shim as duplex.cpp
     participant KV as llama.cpp KV Cache
 
-    App->>Shim: duplex_kv_audio_begin(seq_id=0, start_pos, step_ms=240)
+    alt 音声モード (AUDIO_STREAM / AUDIO_BATCH)
+        App->>Shim: duplex_kv_audio_begin(seq_id=0, start_pos, step_ms=240)
+    else テキストモード (TEXT_ONLY)
+        App->>Shim: duplex_kv_text_begin(seq_id=0, start_pos, text_open_prefix)
+    end
+
     loop 240ms チャンクごと (発話中)
         Mic->>App: PCM float32 チャンク
-        App->>Shim: duplex_kv_audio_push_and_sync(pcm)
-        alt Mode 1: Streaming Audio Encoder (例: Gemma 4)
+        alt AUDIO_STREAM (2): Streaming Audio Encoder (例: Gemma 4 E4B)
+            App->>Shim: duplex_kv_audio_push_and_sync(pcm)
             Shim->>KV: 新規音声フレームの埋め込み行だけ KV 末尾に追記
-        else Mode 2: Non-Causal Encoder (例: Qwen-Omni)
+        else AUDIO_BATCH (1): Non-Causal Encoder (例: Qwen-Omni)
+            App->>Shim: duplex_kv_audio_push_and_sync(pcm)
             Shim->>KV: start_pos まで seq_rm → 蓄積 PCM を再エンコードして書き込み
+        else TEXT_ONLY (0): テキスト専用 LLM + 外部 Streaming ASR (例: Gemma 4 12B / Qwen3)
+            Note over App: 外部 Streaming ASR で仮認識テキストを更新
+            App->>Shim: duplex_kv_text_sync(partial_asr_text)
+            Shim->>KV: 前回トークン列との LCP 差分以降を seq_rm → 新末尾トークンを追記
         end
         Shim-->>App: 更新後の kv_pos を返却
 
-        Note over App,KV: ターンテイキング判定 (Logit Probe)
+        Note over App,KV: ターンテイキング判定 (Logit Probe / 3 モード共通)
         App->>Shim: duplex_kv_decode_tokens(probe_tokens, start_pos=kv_pos, need_last_logit=1)
         Shim->>KV: 仮のプローブトークンを 1 ステップ評価
         App->>Shim: duplex_kv_get_logits_subset([WAIT, BC, SPEAK, INT])
@@ -71,8 +81,12 @@ sequenceDiagram
         Shim->>KV: プローブ仮トークンを KV から即ロールバック
     end
 
-    Note over App,KV: SPEAK 判定 → 音声ターンを閉じてそのまま応答生成
-    App->>Shim: duplex_kv_audio_end(seq_id=0)
+    Note over App,KV: SPEAK 判定 → 入力ターンを閉じてそのまま応答生成
+    alt 音声モード (AUDIO_STREAM / AUDIO_BATCH)
+        App->>Shim: duplex_kv_audio_end(seq_id=0)
+    else テキストモード (TEXT_ONLY)
+        App->>Shim: duplex_kv_text_end(seq_id=0)
+    end
     App->>Shim: duplex_kv_decode_tokens(turn_close_tokens, need_last_logit=1)
     loop トークン生成 (EOG まで)
         App->>Shim: duplex_kv_sample_next(temp, top_k, seed)
@@ -89,12 +103,12 @@ sequenceDiagram
 flowchart LR
     subgraph Seq0["seq_id = 0 : メイン対話 KV"]
         direction LR
-        P0["System Prompt"] --> U0["ユーザー音声埋め込み (追記)"] --> R0["AI 応答トークン"]
+        P0["System Prompt"] --> U0["ユーザー音声埋め込み / ASR テキスト (追記)"] --> R0["AI 応答トークン"]
     end
 
     subgraph Seq1["seq_id = 1 : AI 発話中の割り込み監視 KV"]
         direction LR
-        P1["割り込み判定 Prompt"] --> U1["被せ発話の音声チャンク"] --> J1["CONTINUE / HOLD / YIELD / STEER"]
+        P1["割り込み判定 Prompt"] --> U1["被せ発話の音声 / ASR テキスト"] --> J1["CONTINUE / HOLD / YIELD / STEER"]
     end
 ```
 
@@ -257,12 +271,13 @@ int main(void) {
 |---|---|
 | **バージョン確認** | `duplex_kv_api_version` |
 | **ライフサイクル** | `duplex_kv_create`, `duplex_kv_destroy` |
-| **モデル情報 / GGUF** | `duplex_kv_get_sample_rate`, `duplex_kv_supports_audio_stream`, `duplex_kv_supports_seq_remove`, `duplex_kv_supports_partial_rollback`, `duplex_kv_supports_state_snapshot`, `duplex_kv_get_n_vocab`, `duplex_kv_get_n_embd`, `duplex_kv_get_meta_str`, `duplex_kv_get_default_media_marker` |
+| **モデル情報 / GGUF** | `duplex_kv_get_input_mode`, `duplex_kv_get_sample_rate`, `duplex_kv_supports_audio_stream`, `duplex_kv_supports_seq_remove`, `duplex_kv_supports_partial_rollback`, `duplex_kv_supports_state_snapshot`, `duplex_kv_get_n_vocab`, `duplex_kv_get_n_embd`, `duplex_kv_get_meta_str`, `duplex_kv_get_default_media_marker` |
 | **トークナイズ** | `duplex_kv_tokenize`, `duplex_kv_token_to_piece`, `duplex_kv_is_eog` |
 | **KV 操作 / スナップショット** | `duplex_kv_memory_clear`, `duplex_kv_seq_rm`, `duplex_kv_state_seq_size`, `duplex_kv_state_seq_save`, `duplex_kv_state_seq_load` |
 | **推論 / Logit / サンプル** | `duplex_kv_decode_tokens`, `duplex_kv_get_logits_subset`, `duplex_kv_sample_next` |
 | **音声ストリーム** | `duplex_kv_audio_begin`, `duplex_kv_audio_push_and_sync`, `duplex_kv_audio_end` |
 | **静止画** | `duplex_kv_supports_vision`, `duplex_kv_image_rgb` |
+| **テキストストリーム (LCP 差分)** | `duplex_kv_text_begin`, `duplex_kv_text_sync`, `duplex_kv_text_end` |
 
 ---
 
@@ -350,7 +365,7 @@ cmake --build build
 本プロジェクトの設計にあたり、以下の素晴らしいオープンソースプロジェクト・研究を参考にしています。
 
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp)** — GGUF 推論エンジンおよび `mtmd` マルチモーダル音声エンコーダの基盤。`duplex.cpp` はこの上に直接構築されています。
-- **[whisper.cpp](https://github.com/ggml-org/whisper.cpp)** / **[speech.cpp](https://github.com/ggml-org/speech.cpp)** — ggml エコシステムにおける高速なネイティブ音声認識・音声合成プロジェクト。
+- **[whisper.cpp](https://github.com/ggml-org/whisper.cpp)** / **[speech.cpp](https://github.com/nyosegawa/speech.cpp)** — ggml エコシステムにおける高速なネイティブ音声認識・音声合成プロジェクト。
 - **[Moshi (Kyutai Labs)](https://github.com/kyutai-labs/moshi)** — End-to-End でのフルデュプレックス音声対話を先駆的に実現したモデル・実装。
 - **[MiniCPM-o](https://github.com/OpenBMB/MiniCPM-o)** / **[Qwen2.5-Omni](https://github.com/QwenLM/Qwen2.5-Omni)** — リアルタイム音声対話に対応する代表的なオムニモーダル LLM 群。
 - **[Voice Activity Projection (VAP)](https://github.com/ErikEkstedt/VoiceActivityProjection)** — リアルタイムなターンテイキング・相槌タイミング予測の代表的アプローチ。
