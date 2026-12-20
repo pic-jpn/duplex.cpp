@@ -49,6 +49,8 @@ DUPLEX_KV_API void duplex_kv_destroy(duplex_kv_handle * h);
 DUPLEX_KV_API int32_t duplex_kv_get_input_mode(duplex_kv_handle * h);
 DUPLEX_KV_API int32_t duplex_kv_get_sample_rate(duplex_kv_handle * h);
 DUPLEX_KV_API int32_t duplex_kv_supports_audio_stream(duplex_kv_handle * h);
+/* Independent of input mode, including TEXT_ONLY with a vision-only mmproj. */
+DUPLEX_KV_API int32_t duplex_kv_supports_vision(duplex_kv_handle * h);
 DUPLEX_KV_API int32_t duplex_kv_supports_seq_remove(duplex_kv_handle * h);
 DUPLEX_KV_API int32_t duplex_kv_supports_partial_rollback(duplex_kv_handle * h);
 DUPLEX_KV_API int32_t duplex_kv_supports_state_snapshot(duplex_kv_handle * h);
@@ -113,6 +115,23 @@ DUPLEX_KV_API int32_t duplex_kv_sample_next(
     float temperature,
     int32_t top_k,
     uint32_t seed);
+
+/*
+ * Append one image at the next free position, outside an active audio/text turn.
+ * Supply width * height * 3 bytes of packed RGB24, top row first, no padding.
+ * Each dimension must be in [1, 4096]. mtmd supplies the image markers.
+ * Returns the next position (no logits), or a negative error:
+ *   -1 invalid argument or active turn, -2 vision unavailable, -3 invalid size,
+ *   -4 media setup failed, -5 tokenization failed, -6 context/batch limit,
+ *   -7 evaluation failed or exception (restore or clear the sequence).
+ */
+DUPLEX_KV_API int32_t duplex_kv_image_rgb(
+    duplex_kv_handle * h,
+    int32_t seq_id,
+    int32_t current_pos,
+    const uint8_t * rgb,
+    int32_t width,
+    int32_t height);
 
 /*
  * Unified 2-mode Audio Turn API:

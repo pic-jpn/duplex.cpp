@@ -127,6 +127,18 @@ flowchart LR
 
 ---
 
+## 静止画を会話に追加する
+
+画像対応は上の 3 モードとは独立しています。画像専用の `mmproj` では、`duplex_kv_get_input_mode()` が `TEXT_ONLY` でも `duplex_kv_supports_vision(h)` は 1 を返します。
+
+1. ホスト側で画像を RGB24（上から順に行を並べ、行末の余白なし、各辺 1〜4096 ピクセル）に変換します。
+2. 同じ `seq_id` で音声やテキストの同期中なら、最後の同期を済ませて `duplex_kv_audio_end` または `duplex_kv_text_end` を呼びます。
+3. 会話テンプレートの画像位置で `duplex_kv_image_rgb(h, seq_id, pos, rgb, width, height)` を呼びます。画像マーカーは mtmd が挿入します。成功時の戻り値を次のデコード位置に使い、質問や応答開始トークンを追加してから生成します。
+
+戻り値が負なら処理を止めます。評価失敗（`-7`）では一部の書き込みが残る可能性があるため、該当のシーケンスを復元またはクリアしてください。[SmolVLM の動作例](tests/image_rgb.c)では、赤と青の画像を別々のシーケンスに渡します。
+
+---
+
 ## なぜこの方式にしたのか
 
 ### 1. なぜ Python `ctypes` 直接呼び出しではなく、薄い C/C++ シムを挟むのか
@@ -264,6 +276,7 @@ int main(void) {
 | **KV 操作 / スナップショット** | `duplex_kv_memory_clear`, `duplex_kv_seq_rm`, `duplex_kv_state_seq_size`, `duplex_kv_state_seq_save`, `duplex_kv_state_seq_load` |
 | **推論 / Logit / サンプル** | `duplex_kv_decode_tokens`, `duplex_kv_get_logits_subset`, `duplex_kv_sample_next` |
 | **音声ストリーム** | `duplex_kv_audio_begin`, `duplex_kv_audio_push_and_sync`, `duplex_kv_audio_end` |
+| **静止画** | `duplex_kv_supports_vision`, `duplex_kv_image_rgb` |
 | **テキストストリーム (LCP 差分)** | `duplex_kv_text_begin`, `duplex_kv_text_sync`, `duplex_kv_text_end` |
 
 ---
