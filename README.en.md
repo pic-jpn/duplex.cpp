@@ -81,8 +81,9 @@ sequenceDiagram
         Shim->>KV: Roll back probe tokens immediately
     end
 
-    Note over App,KV: SPEAK triggered -> close input turn & generate reply
+    Note over App,KV: SPEAK triggered -> flush trailing audio, close turn & generate reply
     alt Audio Modes (AUDIO_STREAM / AUDIO_BATCH)
+        App->>Shim: duplex_kv_audio_flush(seq_id=0, end_stream=0)
         App->>Shim: duplex_kv_audio_end(seq_id=0)
     else Text Mode (TEXT_ONLY)
         App->>Shim: duplex_kv_text_end(seq_id=0)
@@ -95,7 +96,7 @@ sequenceDiagram
     end
 ```
 
-### 3. Multi-Sequence KV Cache Isolation (`seq_id=0` / `seq_id=1`)
+### 3. Multi-Sequence KV Cache Isolation & Long-Running Context Management
 
 Initializing with `n_seq_max >= 2` lets a single model context maintain two independent KV spaces simultaneously—allowing real-time monitoring of user interruptions while the assistant is speaking without corrupting the main dialogue context:
 
@@ -111,6 +112,12 @@ flowchart LR
         P1["Overlap Judge Prompt"] --> U1["Overlapping User Audio / ASR Text"] --> J1["CONTINUE / HOLD / YIELD / STEER"]
     end
 ```
+
+To prevent KV overflow or partial-write corruption during long-running sessions, `duplex.cpp` tracks context budgets natively:
+
+- **Exact KV Budget Queries**: Alongside `duplex_kv_get_n_ctx` and `duplex_kv_get_n_ctx_seq`, `duplex_kv_get_seq_remaining(h, seq_id, current_pos)` reports the true remaining KV slot budget—accounting for M-RoPE media spans (`n_tokens > n_pos`) as well as cross-sequence occupancy when `kv_unified = 1` is enabled via `duplex_kv_create_ex`.
+- **Chunked Decode & Atomic Rollback**: Token/embedding batches larger than `n_batch` are split automatically; if any chunk fails or exceeds capacity, partial writes at `>= start_pos` are rolled back via `seq_rm` so no position holes remain in the KV cache.
+- **Synchronized Turn Tracking**: `duplex_kv_memory_clear`, `duplex_kv_seq_rm`, and `duplex_kv_state_seq_load` automatically keep active audio stream state, LCP text state, and M-RoPE slot accounting synchronized with the underlying KV memory.
 
 ### 4. Automatic 3-Mode Input Detection (Capability-Driven)
 
@@ -135,7 +142,7 @@ Vision support is independent of the three input modes. With a vision-only `mmpr
 2. If audio or text synchronization is active on this sequence, finish the last sync and call `duplex_kv_audio_end` or `duplex_kv_text_end`.
 3. Call `duplex_kv_image_rgb(h, seq_id, pos, rgb, width, height)` where the chat template expects an image. mtmd inserts the image markers. Use the returned position to decode the question or assistant prefix before sampling.
 
-Stop on a negative return value. Evaluation failure (`-7`) can leave partial writes, so restore or clear the affected sequence. The [SmolVLM smoke test](tests/image_rgb.c) sends red and blue images to separate sequences.
+Stop on a negative return value. On evaluation failure (`-7`), the shim automatically rolls back partial writes at `>= current_pos`, though callers should still restore or clear the sequence if higher-level turn state diverged. For M-RoPE models (where an image consumes more KV slots than temporal positions), `duplex_kv_get_seq_remaining` reflects the extra slots consumed. The [SmolVLM smoke test](tests/image_rgb.c) sends red and blue images to separate sequences.
 
 ---
 
@@ -154,7 +161,7 @@ Standard OpenAI-compatible HTTP endpoints cannot perform low-latency full-duplex
 Encapsulating PCM accumulation and rollback-reencode inside the C++ shim keeps high-level turn-taking and dialogue logic completely model-agnostic across both causal and non-causal audio encoders.
 
 ### 4. Why a separate repository?
-- Keeps `duplex.cpp` a minimal, focused C++ codebase (1 header + 1 source file, ~650 LOC)
+- Keeps `duplex.cpp` a minimal, focused C++ codebase (1 header + 1 source file)
 - Decouples `llama.cpp` version tracking and native CI/binary builds from host applications
 - Reusable from Python, Rust, Go, C#, or C++ via standard C FFI
 
@@ -247,9 +254,11 @@ int main(void) {
         return 1;
     }
 
-    printf("sr=%d stream=%d partial_rollback=%d snapshot=%d\n",
+    printf("sr=%d stream=%d n_ctx=%d n_ctx_seq=%d partial_rollback=%d snapshot=%d\n",
         duplex_kv_get_sample_rate(h),
         duplex_kv_supports_audio_stream(h),
+        duplex_kv_get_n_ctx(h),
+        duplex_kv_get_n_ctx_seq(h),
         duplex_kv_supports_partial_rollback(h),
         duplex_kv_supports_state_snapshot(h));
 
@@ -267,12 +276,12 @@ See [include/duplex.h](include/duplex.h) for full declarations.
 | Category | Functions |
 |---|---|
 | **ABI Version** | `duplex_kv_api_version` |
-| **Lifecycle** | `duplex_kv_create`, `duplex_kv_destroy` |
-| **Capabilities / GGUF** | `duplex_kv_get_input_mode`, `duplex_kv_get_sample_rate`, `duplex_kv_supports_audio_stream`, `duplex_kv_supports_seq_remove`, `duplex_kv_supports_partial_rollback`, `duplex_kv_supports_state_snapshot`, `duplex_kv_get_n_vocab`, `duplex_kv_get_n_embd`, `duplex_kv_get_meta_str`, `duplex_kv_get_default_media_marker` |
+| **Lifecycle** | `duplex_kv_create_params_default`, `duplex_kv_create_ex`, `duplex_kv_create`, `duplex_kv_destroy` |
+| **Capabilities / Context** | `duplex_kv_get_input_mode`, `duplex_kv_get_sample_rate`, `duplex_kv_supports_audio_stream`, `duplex_kv_supports_vision`, `duplex_kv_supports_seq_remove`, `duplex_kv_supports_partial_rollback`, `duplex_kv_supports_state_snapshot`, `duplex_kv_get_n_vocab`, `duplex_kv_get_n_embd`, `duplex_kv_get_n_ctx`, `duplex_kv_get_n_ctx_seq`, `duplex_kv_get_n_batch`, `duplex_kv_get_n_ubatch`, `duplex_kv_get_n_seq_max`, `duplex_kv_get_kv_unified`, `duplex_kv_get_meta_str`, `duplex_kv_get_default_media_marker` |
 | **Tokenization** | `duplex_kv_tokenize`, `duplex_kv_token_to_piece`, `duplex_kv_is_eog` |
-| **KV / Snapshots** | `duplex_kv_memory_clear`, `duplex_kv_seq_rm`, `duplex_kv_state_seq_size`, `duplex_kv_state_seq_save`, `duplex_kv_state_seq_load` |
-| **Decode / Sampling** | `duplex_kv_decode_tokens`, `duplex_kv_get_logits_subset`, `duplex_kv_sample_next` |
-| **Audio Turn** | `duplex_kv_audio_begin`, `duplex_kv_audio_push_and_sync`, `duplex_kv_audio_end` |
+| **KV / Budget / Snapshots** | `duplex_kv_memory_clear`, `duplex_kv_seq_rm`, `duplex_kv_get_seq_pos_min`, `duplex_kv_get_seq_pos_max`, `duplex_kv_get_seq_remaining`, `duplex_kv_state_seq_size`, `duplex_kv_state_seq_save`, `duplex_kv_state_seq_load` |
+| **Decode / Sampling** | `duplex_kv_decode_tokens`, `duplex_kv_get_logits_subset`, `duplex_kv_sample_next`, `duplex_kv_sample_next_biased` |
+| **Audio Turn** | `duplex_kv_audio_begin`, `duplex_kv_audio_push_and_sync`, `duplex_kv_audio_flush`, `duplex_kv_audio_end` |
 | **Still image** | `duplex_kv_supports_vision`, `duplex_kv_image_rgb` |
 | **Text Turn (LCP Diff)** | `duplex_kv_text_begin`, `duplex_kv_text_sync`, `duplex_kv_text_end` |
 
@@ -336,9 +345,11 @@ This produces `build/libduplex.so` (Linux) or `build/libduplex.dylib` (macOS).
 1. **Match `llama.cpp` headers and runtime binaries**: Always compile against headers from the same `llama.cpp` commit as your runtime `llama`/`mtmd`/`ggml` libraries, and rebuild whenever upgrading `llama.cpp`.
 2. **Windows OpenMP runtime conflict (`OMP: Error #15`)**: Loading `numpy`/`PyTorch` (`libiomp5md.dll`) and `llama.cpp` (`libomp.dll`) in the same Python process on Windows can abort with `OMP: Error #15`. Run the inference server in a separate stdlib-only process, or set `KMP_DUPLICATE_LIB_OK=TRUE` before startup.
 3. **Thread safety**: A `duplex_kv_handle *` instance is **not** thread-safe; serialize calls with an external mutex if shared across threads.
-4. **SWA models & `swa_full`**: For Sliding Window Attention models (e.g., Gemma 4), pass `swa_full = 1` to `duplex_kv_create` so partial KV rollback works reliably.
-5. **Non-streaming audio models (Mode 2) cost**: Because Mode 2 re-encodes accumulated utterance audio on each sync, use a larger `step_ms` (e.g., `480`–`640 ms`) to keep latency bounded.
-6. **Models & runtime libraries are not bundled**: GGUF models, `mmproj` weights, and `llama.cpp` backend DLLs/SOs must be supplied separately at runtime.
+4. **SWA models & `swa_full`**: For Sliding Window Attention models (e.g., Gemma 4), `swa_full = 1` is required for arbitrary-horizon partial KV rollback in long-running sessions (`duplex_kv_supports_partial_rollback()` returns `0` when `swa_full = 0` on SWA models).
+5. **Streaming audio marker deduplication & tail flush**: In `AUDIO_STREAM` mode, `mtmd_audio_stream` emits the model's audio-begin marker (e.g., `<|audio>`) automatically on the first step; if `audio_open_prefix` already ends with that marker, `duplex_kv_audio_begin` deduplicates it automatically. Call `duplex_kv_audio_flush` before `duplex_kv_audio_end` to flush any trailing sub-step audio (`< step_ms`) into KV.
+6. **Non-streaming audio models (Mode 2) cost & buffer cap**: Because Mode 2 re-encodes accumulated utterance audio on each sync, use a larger `step_ms` (e.g., `480`–`640 ms`) to keep latency bounded. Accumulated PCM is capped at 60 seconds by default (`duplex_kv_create_params.max_audio_batch_sec`) and validated against remaining KV budget prior to rollback.
+7. **`duplex_kv_token_to_piece` output buffer**: The written UTF-8 bytes are **not** NUL-terminated; slice using the returned byte count (negative values indicate insufficient buffer size or error).
+8. **Models & runtime libraries are not bundled**: GGUF models, `mmproj` weights, and `llama.cpp` backend DLLs/SOs must be supplied separately at runtime. See [tests/kv_context_safety.c](tests/kv_context_safety.c) and [tests/image_rgb.c](tests/image_rgb.c) for regression and smoke tests.
 
 ---
 

@@ -81,8 +81,9 @@ sequenceDiagram
         Shim->>KV: プローブ仮トークンを KV から即ロールバック
     end
 
-    Note over App,KV: SPEAK 判定 → 入力ターンを閉じてそのまま応答生成
+    Note over App,KV: SPEAK 判定 → 端数音声をフラッシュし入力ターンを閉じて応答生成
     alt 音声モード (AUDIO_STREAM / AUDIO_BATCH)
+        App->>Shim: duplex_kv_audio_flush(seq_id=0, end_stream=0)
         App->>Shim: duplex_kv_audio_end(seq_id=0)
     else テキストモード (TEXT_ONLY)
         App->>Shim: duplex_kv_text_end(seq_id=0)
@@ -95,7 +96,7 @@ sequenceDiagram
     end
 ```
 
-### 3. マルチシーケンスによる KV キャッシュ分離（`seq_id=0` / `seq_id=1`）
+### 3. マルチシーケンスによる KV キャッシュ分離と長時間稼働時の容量管理
 
 `n_seq_max >= 2` で初期化すると、1 つのモデルコンテキスト内で 2 つの独立した KV 空間を並行運用できます。AI が発話している最中にユーザーが割り込んでも、メイン対話（`seq_id=0`）を壊さずに割り込み意図を判定できます。
 
@@ -111,6 +112,12 @@ flowchart LR
         P1["割り込み判定 Prompt"] --> U1["被せ発話の音声 / ASR テキスト"] --> J1["CONTINUE / HOLD / YIELD / STEER"]
     end
 ```
+
+長時間セッションでコンテキスト溢れや KV 破損を防ぐため、`duplex.cpp` は以下をネイティブに管理します。
+
+- **実効コンテキストと残容量の取得**: `duplex_kv_get_n_ctx` / `duplex_kv_get_n_ctx_seq` に加え、M-RoPE 画像（`n_tokens > n_pos` となる追加 KV スロット消費）や `kv_unified = 1`（`duplex_kv_create_ex` で全シーケンス共有プールを有効化した場合の他シーケンス占有分）まで加味した残り KV スロット数を `duplex_kv_get_seq_remaining(h, seq_id, current_pos)` で取得できます。
+- **自動バッチ分割と失敗時ロールバック**: `n_batch` を超える長文・埋め込みデコードは内部で自動チャンク分割され、途中で KV 上限やエラーが発生した場合は部分書き込みを `seq_rm` で自動ロールバックして position の歯抜け（KV ホール）を防ぎます。
+- **状態トラッキングの自動同期**: `duplex_kv_memory_clear` や `duplex_kv_seq_rm`、`duplex_kv_state_seq_load` 実行時に、アクティブな音声ストリーム・LCP テキスト状態・M-RoPE スロット追跡も自動で同期・解放されます。
 
 ### 4. 3 モード入力の自動切替（ケーパビリティ判定）
 
@@ -135,7 +142,7 @@ flowchart LR
 2. 同じ `seq_id` で音声やテキストの同期中なら、最後の同期を済ませて `duplex_kv_audio_end` または `duplex_kv_text_end` を呼びます。
 3. 会話テンプレートの画像位置で `duplex_kv_image_rgb(h, seq_id, pos, rgb, width, height)` を呼びます。画像マーカーは mtmd が挿入します。成功時の戻り値を次のデコード位置に使い、質問や応答開始トークンを追加してから生成します。
 
-戻り値が負なら処理を止めます。評価失敗（`-7`）では一部の書き込みが残る可能性があるため、該当のシーケンスを復元またはクリアしてください。[SmolVLM の動作例](tests/image_rgb.c)では、赤と青の画像を別々のシーケンスに渡します。
+戻り値が負なら処理を止めます。評価失敗（`-7`）時はシム内部で `current_pos` 以降の部分書き込みを自動ロールバックしますが、上位の状態とズレがある場合はシーケンスを復元またはクリアしてください。M-RoPE 採用モデル（時間方向の `pos` 増分より多くの KV スロットを消費するモデル）でも、`duplex_kv_get_seq_remaining` は実消費スロット数を反映した残量を返します。[SmolVLM の動作例](tests/image_rgb.c)では、赤と青の画像を別々のシーケンスに渡します。
 
 ---
 
@@ -156,7 +163,7 @@ flowchart LR
 音声対応 LLM には Causal Streaming Encoder と Non-Causal Encoder の両方が存在します。PCM バッファ管理とロールバック再評価を C++ シム側へ隠蔽することで、上位のターン制御・対話ロジックをモデル非依存に保てます。
 
 ### 4. なぜアプリケーション本体と別リポジトリに分離したのか
-- `duplex.cpp` 自体は **ヘッダ 1 本・ソース 1 本（約 650 行）の軽量 C++ プロジェクト** に保てる
+- `duplex.cpp` 自体は **ヘッダ 1 本・ソース 1 本の軽量 C++ プロジェクト** に保てる
 - `llama.cpp` のバージョン追従や Windows / Linux / macOS 向けバイナリビルドを、上位アプリから独立して管理できる
 - Python に限らず Rust / Go / C# / C++ 等からそのまま FFI 利用できる
 
@@ -250,9 +257,11 @@ int main(void) {
         return 1;
     }
 
-    printf("sr=%d stream=%d partial_rollback=%d snapshot=%d\n",
+    printf("sr=%d stream=%d n_ctx=%d n_ctx_seq=%d partial_rollback=%d snapshot=%d\n",
         duplex_kv_get_sample_rate(h),
         duplex_kv_supports_audio_stream(h),
+        duplex_kv_get_n_ctx(h),
+        duplex_kv_get_n_ctx_seq(h),
         duplex_kv_supports_partial_rollback(h),
         duplex_kv_supports_state_snapshot(h));
 
@@ -270,12 +279,12 @@ int main(void) {
 | カテゴリ | 主な関数 |
 |---|---|
 | **バージョン確認** | `duplex_kv_api_version` |
-| **ライフサイクル** | `duplex_kv_create`, `duplex_kv_destroy` |
-| **モデル情報 / GGUF** | `duplex_kv_get_input_mode`, `duplex_kv_get_sample_rate`, `duplex_kv_supports_audio_stream`, `duplex_kv_supports_seq_remove`, `duplex_kv_supports_partial_rollback`, `duplex_kv_supports_state_snapshot`, `duplex_kv_get_n_vocab`, `duplex_kv_get_n_embd`, `duplex_kv_get_meta_str`, `duplex_kv_get_default_media_marker` |
+| **ライフサイクル** | `duplex_kv_create_params_default`, `duplex_kv_create_ex`, `duplex_kv_create`, `duplex_kv_destroy` |
+| **モデル情報 / コンテキスト** | `duplex_kv_get_input_mode`, `duplex_kv_get_sample_rate`, `duplex_kv_supports_audio_stream`, `duplex_kv_supports_vision`, `duplex_kv_supports_seq_remove`, `duplex_kv_supports_partial_rollback`, `duplex_kv_supports_state_snapshot`, `duplex_kv_get_n_vocab`, `duplex_kv_get_n_embd`, `duplex_kv_get_n_ctx`, `duplex_kv_get_n_ctx_seq`, `duplex_kv_get_n_batch`, `duplex_kv_get_n_ubatch`, `duplex_kv_get_n_seq_max`, `duplex_kv_get_kv_unified`, `duplex_kv_get_meta_str`, `duplex_kv_get_default_media_marker` |
 | **トークナイズ** | `duplex_kv_tokenize`, `duplex_kv_token_to_piece`, `duplex_kv_is_eog` |
-| **KV 操作 / スナップショット** | `duplex_kv_memory_clear`, `duplex_kv_seq_rm`, `duplex_kv_state_seq_size`, `duplex_kv_state_seq_save`, `duplex_kv_state_seq_load` |
-| **推論 / Logit / サンプル** | `duplex_kv_decode_tokens`, `duplex_kv_get_logits_subset`, `duplex_kv_sample_next` |
-| **音声ストリーム** | `duplex_kv_audio_begin`, `duplex_kv_audio_push_and_sync`, `duplex_kv_audio_end` |
+| **KV 操作 / 容量 / スナップショット** | `duplex_kv_memory_clear`, `duplex_kv_seq_rm`, `duplex_kv_get_seq_pos_min`, `duplex_kv_get_seq_pos_max`, `duplex_kv_get_seq_remaining`, `duplex_kv_state_seq_size`, `duplex_kv_state_seq_save`, `duplex_kv_state_seq_load` |
+| **推論 / Logit / サンプル** | `duplex_kv_decode_tokens`, `duplex_kv_get_logits_subset`, `duplex_kv_sample_next`, `duplex_kv_sample_next_biased` |
+| **音声ストリーム** | `duplex_kv_audio_begin`, `duplex_kv_audio_push_and_sync`, `duplex_kv_audio_flush`, `duplex_kv_audio_end` |
 | **静止画** | `duplex_kv_supports_vision`, `duplex_kv_image_rgb` |
 | **テキストストリーム (LCP 差分)** | `duplex_kv_text_begin`, `duplex_kv_text_sync`, `duplex_kv_text_end` |
 
@@ -350,13 +359,19 @@ cmake --build build
    - 1 つの `duplex_kv_handle *` インスタンスはスレッドセーフではありません。複数スレッドからアクセスする場合は呼び出し側で排他制御を行ってください。
 
 4. **SWA（Sliding Window Attention）モデルと `swa_full`**
-   - Gemma 4 など SWA を持つモデルで KV キャッシュの部分ロールバック（`duplex_kv_seq_rm`）を安定動作させるため、`duplex_kv_create` の `swa_full` は原則 `1` を指定してください。
+   - Gemma 4 など SWA 層を持つモデルで長時間稼働にわたり任意位置への KV 部分ロールバック（`duplex_kv_seq_rm`）を行うには、`swa_full = 1` が必須です（`swa_full = 0` の場合、`duplex_kv_supports_partial_rollback()` は `0` を返します）。
 
-5. **非ストリーミング音声モデル（Mode 2）の計算量**
-   - `duplex_kv_supports_audio_stream() == 0` のモデルではチャンクごとに発話頭から再エンコードするため、`duplex_kv_audio_begin` の `step_ms` をやや大きめ（例: `480`〜`640 ms`）に設定することを推奨します。
+5. **音声開始マーカーの自動重複抑止と末尾フラッシュ**
+   - `AUDIO_STREAM` モードでは `mtmd_audio_stream` が初回出力時に音声開始トークン（例: `<|audio>`）を自動付与するため、`audio_open_prefix` 末尾に同トークンが含まれている場合は `duplex_kv_audio_begin` が重複を自動除去します。また発話終了時は `duplex_kv_audio_end` の前に `duplex_kv_audio_flush` を呼ぶことで、`step_ms` 未満の端数音声も漏れなく KV に反映できます。
 
-6. **モデルファイル・バックエンドバイナリは同梱されません**
-   - GGUF モデル、`mmproj`、`llama.cpp` のバックエンド DLL/SO は本リポジトリに含まれません。実行時に `backend_dir` と OS の共有ライブラリ探索パスを指定してください。
+6. **非ストリーミング音声モデル（Mode 2）の計算量とバッファ上限**
+   - `duplex_kv_supports_audio_stream() == 0` のモデルではチャンクごとに発話頭から再エンコードするため、`duplex_kv_audio_begin` の `step_ms` をやや大きめ（例: `480`〜`640 ms`）に設定することを推奨します。蓄積 PCM はデフォルト最大 60 秒（`duplex_kv_create_params.max_audio_batch_sec` で変更可）で保護され、再エンコード前に残り KV 容量が検証されます。
+
+7. **`duplex_kv_token_to_piece` のバッファ仕様**
+   - 出力バッファは **NUL 終端されません**。必ず戻り値のバイト数（負の場合はバッファ不足／エラー）を使ってスライスしてください。
+
+8. **モデルファイル・バックエンドバイナリは同梱されません**
+   - GGUF モデル、`mmproj`、`llama.cpp` のバックエンド DLL/SO は本リポジトリに含まれません。実行時に `backend_dir` と OS の共有ライブラリ探索パスを指定してください。動作確認用の回帰テストは [tests/kv_context_safety.c](tests/kv_context_safety.c) および [tests/image_rgb.c](tests/image_rgb.c) を参照してください。
 
 ---
 
