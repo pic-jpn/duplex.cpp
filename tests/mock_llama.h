@@ -39,10 +39,14 @@ void mock_engine_reset_log_set_counts(void);
 
 /* Direct KV state observation (for verifying duplex.cpp invariants) */
 int32_t mock_engine_get_seq_cell_count(int32_t seq_id);
+int32_t mock_engine_get_seq_cell_value(int32_t seq_id, int32_t pos);
 int32_t mock_engine_seq_is_contiguous(int32_t seq_id);
 int32_t mock_engine_get_seq_pos_min(int32_t seq_id);
 int32_t mock_engine_get_seq_pos_max(int32_t seq_id);
 int32_t mock_engine_get_total_occupied_cells(void);
+int32_t mock_engine_get_decode_call_count(void);
+int32_t mock_engine_get_seq_rm_call_count(void);
+void mock_engine_reset_call_counters(void);
 int32_t mock_engine_get_active_context_count(void);
 int32_t mock_engine_get_active_sampler_count(void);
 int32_t mock_engine_get_active_audio_stream_count(void);

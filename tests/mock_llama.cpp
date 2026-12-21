@@ -36,6 +36,8 @@ struct MockGlobals {
 
     int32_t llama_log_set_count = 0;
     int32_t mtmd_log_set_count = 0;
+    int32_t decode_call_count = 0;
+    int32_t seq_rm_call_count = 0;
 
     int32_t active_contexts = 0;
     int32_t active_samplers = 0;
@@ -205,6 +207,29 @@ int32_t mock_engine_get_seq_cell_count(int32_t seq_id) {
         extra += kv.second;
     }
     return static_cast<int32_t>(cells.size()) + extra;
+}
+
+int32_t mock_engine_get_seq_cell_value(int32_t seq_id, int32_t pos) {
+    if (!g_mock.latest_ctx || seq_id < 0 ||
+        static_cast<uint32_t>(seq_id) >= g_mock.latest_ctx->mem.n_seq_max) {
+        return -1;
+    }
+    const auto & cells = g_mock.latest_ctx->mem.seq_cells[seq_id];
+    auto it = cells.find(static_cast<llama_pos>(pos));
+    return (it == cells.end()) ? -1 : it->second;
+}
+
+int32_t mock_engine_get_decode_call_count(void) {
+    return g_mock.decode_call_count;
+}
+
+int32_t mock_engine_get_seq_rm_call_count(void) {
+    return g_mock.seq_rm_call_count;
+}
+
+void mock_engine_reset_call_counters(void) {
+    g_mock.decode_call_count = 0;
+    g_mock.seq_rm_call_count = 0;
 }
 
 int32_t mock_engine_seq_is_contiguous(int32_t seq_id) {
@@ -447,6 +472,7 @@ void llama_memory_clear(llama_memory_t mem, bool /*data*/) {
 }
 
 bool llama_memory_seq_rm(llama_memory_t mem, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    ++g_mock.seq_rm_call_count;
     if (!mem) {
         return false;
     }
@@ -552,6 +578,7 @@ size_t llama_state_seq_set_data(struct llama_context * ctx, const uint8_t * src,
 }
 
 int32_t llama_decode(struct llama_context * ctx, struct llama_batch batch) {
+    ++g_mock.decode_call_count;
     if (!ctx || batch.n_tokens <= 0) {
         return -1;
     }
@@ -562,6 +589,28 @@ int32_t llama_decode(struct llama_context * ctx, struct llama_batch batch) {
     if (g_mock.fail_decode_countdown > 0) {
         --g_mock.fail_decode_countdown;
     }
+    // Enforce unified KV pool capacity strictly so budget bugs in duplex.cpp cannot hide
+    if (ctx->mem.kv_unified) {
+        int32_t occupied = 0;
+        for (uint32_t s = 0; s < ctx->mem.n_seq_max; ++s) {
+            occupied += static_cast<int32_t>(ctx->mem.seq_cells[s].size());
+            for (const auto & kv : ctx->mem.seq_extra_cells[s]) {
+                occupied += kv.second;
+            }
+        }
+        int32_t new_slots = 0;
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            const llama_seq_id sid = batch.seq_id[i][0];
+            const llama_pos pos = batch.pos[i];
+            if (sid >= 0 && static_cast<uint32_t>(sid) < ctx->mem.n_seq_max &&
+                ctx->mem.seq_cells[sid].find(pos) == ctx->mem.seq_cells[sid].end()) {
+                ++new_slots;
+            }
+        }
+        if (occupied + new_slots > static_cast<int32_t>(ctx->mem.n_ctx)) {
+            return -1;
+        }
+    }
     bool need_logit = false;
     int32_t last_val = 0;
     for (int32_t i = 0; i < batch.n_tokens; ++i) {
@@ -569,6 +618,10 @@ int32_t llama_decode(struct llama_context * ctx, struct llama_batch batch) {
         const llama_pos pos = batch.pos[i];
         if (sid < 0 || static_cast<uint32_t>(sid) >= ctx->mem.n_seq_max ||
             pos < 0 || static_cast<uint32_t>(pos) >= ctx->mem.n_ctx_seq) {
+            return -1;
+        }
+        // Reject un-rolled-back overwrite of an already-occupied KV cell
+        if (ctx->mem.seq_cells[sid].find(pos) != ctx->mem.seq_cells[sid].end()) {
             return -1;
         }
         const int32_t val = batch.token ? static_cast<int32_t>(batch.token[i]) : 1000;
@@ -889,7 +942,15 @@ int32_t mtmd_helper_eval_chunks(
             ++cur;
         }
         if (c.n_tokens > static_cast<size_t>(c.n_pos) && c.n_pos > 0) {
-            lctx->mem.seq_extra_cells[seq_id][n_past] += static_cast<int32_t>(c.n_tokens - static_cast<size_t>(c.n_pos));
+            const size_t extra = c.n_tokens - static_cast<size_t>(c.n_pos);
+            const size_t base = extra / static_cast<size_t>(c.n_pos);
+            const size_t rem = extra % static_cast<size_t>(c.n_pos);
+            for (llama_pos i = 0; i < c.n_pos; ++i) {
+                const int32_t add = static_cast<int32_t>(base + (static_cast<size_t>(i) < rem ? 1 : 0));
+                if (add > 0) {
+                    lctx->mem.seq_extra_cells[seq_id][n_past + i] += add;
+                }
+            }
         }
     }
     lctx->has_logits = false;

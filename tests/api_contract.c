@@ -241,11 +241,179 @@ static void test_fault_injection_and_kv_unified_safety(void) {
     printf("[PASS] test_fault_injection_and_kv_unified_safety\n");
 }
 
+static void assert_seq_tokens_match(duplex_kv_handle * h, int32_t seq_id, const char * expected_text) {
+    int32_t expected[128];
+    const int32_t n = duplex_kv_tokenize(
+        h, expected_text, (int32_t) strlen(expected_text), expected, 128, 0, 0);
+    CHECK(n >= 0);
+    CHECK(duplex_kv_get_seq_next_pos(h, seq_id) == n);
+    CHECK(mock_engine_get_seq_cell_count(seq_id) == n);
+    for (int32_t i = 0; i < n; ++i) {
+        CHECK(mock_engine_get_seq_cell_value(seq_id, i) == expected[i]);
+    }
+    // Cell immediately after the end must not exist
+    CHECK(mock_engine_get_seq_cell_value(seq_id, n) == -1);
+}
+
+static void test_kv_rollback_semantics(void) {
+    // 1. LCP partial rollback, shortening, manual mid-turn seq_rm sync, 2-seq isolation, and snapshot restore
+    {
+        mock_engine_reset();
+        duplex_kv_handle * h = create_mock_handle(256, 64, 2, 0, 1, 0);
+        CHECK(h != NULL);
+
+        // Populate seq 1 as an independent bystander that must NEVER be disturbed by seq 0 rollbacks
+        int32_t s1_pos = duplex_kv_text_begin(h, 1, 0, "S1:");
+        CHECK(s1_pos == 3);
+        int32_t r1 = 0, d1 = 0;
+        s1_pos = duplex_kv_text_sync(h, 1, "keepme", 6, s1_pos, &r1, &d1);
+        CHECK(s1_pos == 9);
+        assert_seq_tokens_match(h, 1, "S1:keepme");
+
+        // seq 0: "U:hello world"
+        int32_t p0 = duplex_kv_text_begin(h, 0, 0, "U:");
+        CHECK(p0 == 2);
+        int32_t reused = 0, decoded = 0;
+        p0 = duplex_kv_text_sync(h, 0, "hello world", -1, p0, &reused, &decoded);
+        CHECK(p0 == 13 && reused == 0 && decoded == 11);
+        assert_seq_tokens_match(h, 0, "U:hello world");
+
+        // Identical text sync must be a true fast-path (0 seq_rm, 0 decode)
+        mock_engine_reset_call_counters();
+        p0 = duplex_kv_text_sync(h, 0, "hello world", -1, p0, &reused, &decoded);
+        CHECK(p0 == 13 && reused == 11 && decoded == 0);
+        CHECK(mock_engine_get_seq_rm_call_count() == 0);
+        CHECK(mock_engine_get_decode_call_count() == 0);
+
+        // ASR correction shortening + suffix rewrite: "hello world" -> "help!"
+        // Prefix "U:hel" (pos 0..4) stays intact; pos 5..12 rolled back; "p!" decoded at pos 5..6
+        mock_engine_reset_call_counters();
+        p0 = duplex_kv_text_sync(h, 0, "help!", -1, p0, &reused, &decoded);
+        CHECK(p0 == 7 && reused == 3 && decoded == 2);
+        CHECK(mock_engine_get_seq_rm_call_count() == 1);
+        CHECK(mock_engine_get_decode_call_count() == 1);
+        assert_seq_tokens_match(h, 0, "U:help!");
+        CHECK(mock_engine_get_seq_cell_value(0, 7) == -1);
+        CHECK(mock_engine_get_seq_cell_value(0, 12) == -1);
+
+        // Pure shortening: "help!" -> "he" (1 seq_rm, 0 decode)
+        mock_engine_reset_call_counters();
+        p0 = duplex_kv_text_sync(h, 0, "he", -1, p0, &reused, &decoded);
+        CHECK(p0 == 4 && reused == 2 && decoded == 0);
+        CHECK(mock_engine_get_seq_rm_call_count() == 1);
+        CHECK(mock_engine_get_decode_call_count() == 0);
+        assert_seq_tokens_match(h, 0, "U:he");
+
+        // Manual mid-turn seq_rm removes part of the text body while keeping turn active
+        p0 = duplex_kv_text_sync(h, 0, "abcdef", -1, p0, &reused, &decoded);
+        CHECK(p0 == 8);
+        CHECK(duplex_kv_seq_rm(h, 0, 5, -1) == 1); // drops "def", leaves "U:abc"
+        CHECK(duplex_kv_get_seq_state(h, 0) == DUPLEX_KV_SEQ_TEXT_ACTIVE);
+        assert_seq_tokens_match(h, 0, "U:abc");
+        p0 = duplex_kv_text_sync(h, 0, "abcXYZ", -1, 5, &reused, &decoded);
+        CHECK(p0 == 8 && reused == 3 && decoded == 3);
+        assert_seq_tokens_match(h, 0, "U:abcXYZ");
+
+        // Snapshot save -> mutate -> snapshot load must restore exact cell values and reset state to IDLE
+        uint8_t snap[4096];
+        const size_t req = duplex_kv_state_seq_size(h, 0);
+        CHECK(req > 0 && req <= sizeof(snap));
+        CHECK(duplex_kv_state_seq_save(h, 0, snap, sizeof(snap)) == req);
+
+        p0 = duplex_kv_text_sync(h, 0, "completely different", -1, p0, &reused, &decoded);
+        CHECK(p0 == 22);
+        assert_seq_tokens_match(h, 0, "U:completely different");
+
+        CHECK(duplex_kv_state_seq_load(h, 0, snap, req) == req);
+        CHECK(duplex_kv_get_seq_state(h, 0) == DUPLEX_KV_SEQ_IDLE);
+        assert_seq_tokens_match(h, 0, "U:abcXYZ");
+
+        // Verify seq 1 was completely untouched throughout all seq 0 rollbacks/loads
+        CHECK(duplex_kv_get_seq_state(h, 1) == DUPLEX_KV_SEQ_TEXT_ACTIVE);
+        assert_seq_tokens_match(h, 1, "S1:keepme");
+
+        // M-RoPE image rollback must fully reclaim extra KV slots
+        CHECK(duplex_kv_seq_rm(h, 0, 0, -1) == 1);
+        const int32_t rem_empty = duplex_kv_get_seq_remaining(h, 0, 0);
+        uint8_t rgb[8 * 8 * 3] = {0};
+        int32_t ipos = duplex_kv_image_rgb(h, 0, 0, rgb, 8, 8);
+        CHECK(ipos == 4);
+        CHECK(duplex_kv_get_seq_remaining(h, 0, ipos) == rem_empty - 16);
+        CHECK(duplex_kv_seq_rm(h, 0, 0, -1) == 1);
+        CHECK(duplex_kv_get_seq_remaining(h, 0, 0) == rem_empty);
+
+        // AUDIO_STREAM: probe rollback keeps AUDIO_ACTIVE, prefix rollback drops to IDLE & frees stream
+        int32_t apos = duplex_kv_audio_begin(h, 0, 0, 240, "AU:");
+        CHECK(apos == 3);
+        CHECK(mock_engine_get_active_audio_stream_count() == 1);
+        float pcm[3840] = {0};
+        int32_t rows = 0;
+        apos = duplex_kv_audio_push_and_sync(h, 0, pcm, 3840, apos, &rows);
+        CHECK(apos == 6 && rows == 3);
+        int32_t probe_toks[2] = {20, 21};
+        CHECK(duplex_kv_decode_tokens(h, probe_toks, 2, apos, 0, 1) == 8);
+        CHECK(duplex_kv_seq_rm(h, 0, apos, -1) == 1);
+        CHECK(duplex_kv_get_seq_state(h, 0) == DUPLEX_KV_SEQ_AUDIO_ACTIVE);
+        CHECK(mock_engine_get_active_audio_stream_count() == 1);
+        // Rolling back before stream_start_pos (pos 0) must deactivate and free audio stream
+        CHECK(duplex_kv_seq_rm(h, 0, 0, -1) == 1);
+        CHECK(duplex_kv_get_seq_state(h, 0) == DUPLEX_KV_SEQ_IDLE);
+        CHECK(mock_engine_get_active_audio_stream_count() == 0);
+
+        duplex_kv_destroy(h);
+        CHECK(mock_engine_get_active_context_count() == 0);
+    }
+
+    // 2. AUDIO_BATCH re-encode rollback & eval failure preserves prior prompt KV
+    {
+        mock_engine_reset();
+        mock_engine_config cfg = mock_engine_default_config();
+        cfg.support_audio = 1;
+        cfg.support_audio_stream = 0; // force AUDIO_BATCH
+        mock_engine_set_config(&cfg);
+
+        duplex_kv_handle * h = create_mock_handle(256, 64, 2, 0, 1, 0);
+        CHECK(h != NULL);
+        CHECK(duplex_kv_get_input_mode(h) == DUPLEX_KV_INPUT_AUDIO_BATCH);
+
+        // Write a prompt prefix at pos 0..3
+        int32_t pfx[4] = {40, 41, 42, 43};
+        CHECK(duplex_kv_decode_tokens(h, pfx, 4, 0, 0, 0) == 4);
+
+        int32_t apos = duplex_kv_audio_begin(h, 0, 4, 240, "A:");
+        CHECK(apos == 4);
+        float pcm[4800] = {0};
+        int32_t rows = 0;
+        int32_t p1 = duplex_kv_audio_push_and_sync(h, 0, pcm, 4800, apos, &rows);
+        CHECK(p1 > 4 && rows > 0);
+        // Prompt prefix 0..3 must remain intact
+        for (int32_t i = 0; i < 4; ++i) {
+            CHECK(mock_engine_get_seq_cell_value(0, i) == pfx[i]);
+        }
+
+        // Next re-encode fails during eval_chunks -> audio region (>= 4) rolled back, prefix 0..3 intact!
+        mock_engine_fail_eval_chunks_next(1);
+        CHECK(duplex_kv_audio_push_and_sync(h, 0, pcm, 4800, p1, &rows) == -7);
+        CHECK(duplex_kv_get_last_error(h) == DUPLEX_KV_ERR_DECODE_FAILED);
+        CHECK(duplex_kv_get_seq_next_pos(h, 0) == 4);
+        CHECK(mock_engine_get_seq_cell_value(0, 4) == -1);
+        for (int32_t i = 0; i < 4; ++i) {
+            CHECK(mock_engine_get_seq_cell_value(0, i) == pfx[i]);
+        }
+
+        duplex_kv_destroy(h);
+        CHECK(mock_engine_get_active_context_count() == 0);
+    }
+
+    printf("[PASS] test_kv_rollback_semantics\n");
+}
+
 int main(void) {
     test_global_log_isolation();
     test_unified_error_and_state_model();
     test_per_sequence_sampler_independence();
     test_fault_injection_and_kv_unified_safety();
+    test_kv_rollback_semantics();
     printf("ALL API CONTRACT TESTS PASSED.\n");
     return 0;
 }

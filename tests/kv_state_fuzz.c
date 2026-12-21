@@ -32,6 +32,10 @@ static uint32_t rng_next(uint32_t * state) {
 
 static void assert_kv_invariants(duplex_kv_handle * h, int32_t n_seq_max) {
     const int32_t ctx_seq = duplex_kv_get_n_ctx_seq(h);
+    const int32_t n_ctx = duplex_kv_get_n_ctx(h);
+    const int32_t kv_unified = duplex_kv_get_kv_unified(h);
+    const int32_t total_occ = mock_engine_get_total_occupied_cells();
+
     for (int32_t s = 0; s < n_seq_max; ++s) {
         const int32_t pmax_api = duplex_kv_get_seq_pos_max(h, s);
         const int32_t pmax_raw = mock_engine_get_seq_pos_max(s);
@@ -47,7 +51,14 @@ static void assert_kv_invariants(duplex_kv_handle * h, int32_t n_seq_max) {
         CHECK(mock_engine_seq_is_contiguous(s) == 1);
 
         const int32_t rem = duplex_kv_get_seq_remaining(h, s, next_pos);
-        CHECK(rem >= 0 && rem <= ctx_seq);
+        const int32_t temporal_rem = (next_pos < ctx_seq) ? (ctx_seq - next_pos) : 0;
+        const int32_t pool_rem = kv_unified
+                                     ? ((total_occ < n_ctx) ? (n_ctx - total_occ) : 0)
+                                     : ((mock_engine_get_seq_cell_count(s) < ctx_seq)
+                                            ? (ctx_seq - mock_engine_get_seq_cell_count(s))
+                                            : 0);
+        const int32_t expected_rem = (temporal_rem < pool_rem) ? temporal_rem : pool_rem;
+        CHECK(rem == expected_rem);
 
         const int32_t st = duplex_kv_get_seq_state(h, s);
         CHECK(st == DUPLEX_KV_SEQ_IDLE || st == DUPLEX_KV_SEQ_AUDIO_ACTIVE || st == DUPLEX_KV_SEQ_TEXT_ACTIVE);
