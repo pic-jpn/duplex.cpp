@@ -76,6 +76,8 @@ In the landscape of spoken dialogue architectures, `duplex.cpp` bridges **genera
 
 ## Quick Start
 
+> **Reference Application**: For a complete host application implementing microphone capture, Streaming ASR, Logit Probe turn-taking, TTS playback, and barge-in handling on top of `duplex.cpp`, see [**DuplexKit**](https://github.com/pic-jpn/DuplexKit).
+
 ### Minimal Python (`ctypes`) Example
 
 ```python

@@ -76,6 +76,8 @@ flowchart LR
 
 ## クイックスタート
 
+> **上位アプリケーションの実装例**: マイク入力・Streaming ASR・Logit Probe によるターンテイキング判定・TTS 再生・割り込み制御まで含めた実装例は [**DuplexKit**](https://github.com/pic-jpn/DuplexKit) を参照してください。
+
 ### Python（`ctypes`）からの最小呼び出し例
 
 ```python
