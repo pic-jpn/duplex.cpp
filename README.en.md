@@ -51,19 +51,25 @@ flowchart LR
 
 ## Comparison with Existing Approaches (Pros / Cons)
 
-| Aspect | `llama-server` (HTTP / OpenAI / WS `/v1/realtime`) | Direct FFI to `libllama` (Python `ctypes`, etc.) | **`duplex.cpp` (In-Process C ABI Shim)** |
+In the landscape of spoken dialogue architectures, `duplex.cpp` bridges **general-purpose LLM capabilities** and **full-duplex-style low-latency turn-taking / barge-in**:
+
+| Aspect | ASR → LLM → TTS Cascade (Turn-based / HTTP) | End-to-End Full-Duplex Speech Models (e.g., Moshi) | **`duplex.cpp` (In-Process `llama.cpp` KV Control)** |
 |---|---|---|---|
-| **240ms KV append + Probe rollback** | Difficult or constrained by protocol boundaries | Possible, but complex to maintain safely | **Native first-class primitive** |
-| **ABI stability across `llama.cpp` updates** | High (HTTP/JSON boundary) | Low (struct layout changes cause crashes) | **High (opaque handle + primitives only)** |
-| **Multi-language FFI (Python / Rust / C# / Go)** | Easy via HTTP client | Requires maintaining large struct bindings per language | **Easy (single header `duplex.h`)** |
-| **Multi-client scaling / load balancing** | **Strong** | Poor | Not intended (single-node ultra-low-latency focus) |
-| **Setup friction** | **Run prebuilt server binary** | Manual struct definition sync | Requires building against matching `llama.cpp` headers |
+| **Model Flexibility & Ecosystem** | **High** (swap in any text LLM) | Low (locked to dedicated speech architecture & weights) | **High** (works with any GGUF LLM and audio/vision `mmproj`) |
+| **Response Latency (TTFT) & Lookahead** | High (waits for VAD end + re-prefills prompt each turn) | **Ultra-low** (continuous simultaneous audio streams) | **Low** (incremental KV ingest during speech; no re-prefill on commit) |
+| **Backchannel & Interruption Control** | Hard (no mid-utterance KV probing) | Learned implicitly (harder to steer via prompts) | **High** (1-step Logit Probe + instant `seq_rm` rollback) |
+| **Native Overlapping Voice & Prosody** | External TTS required | **Native end-to-end** | External TTS required (text generation + TTS sync) |
+| **Tool Use, Knowledge & Multilingual Quality** | **Strong** (full general LLM capability) | Often narrower than frontier text LLMs | **Strong** (full general LLM capability) |
+
+> **Why an in-process C ABI shim instead of `llama-server` (HTTP) or direct `libllama` FFI?**
+> Per-240ms KV appends, 1-step probes, and immediate `seq_rm` rollbacks are awkward across HTTP boundaries, while binding `llama.cpp` C structs directly in Python/FFI breaks whenever upstream struct layouts change. `duplex.cpp` sits cleanly in between with an opaque-handle, primitive-only C ABI.
 
 ### Honest Trade-offs (Cons / When Not to Use)
 
-- **Coupled to `llama.cpp` headers at build time**: While the external C ABI stays stable, `duplex.cpp` links directly against `llama.h` / `mtmd.h`. Rebuild `duplex.cpp` whenever you upgrade `llama.cpp`.
+- **Not native end-to-end audio synthesis**: Unlike Moshi, `duplex.cpp` does not synthesize overlapping speech waveforms directly; TTS playback, barge-in audio cancellation, and playback-position tracking live in the host app.
 - **Higher-level full-duplex orchestration is left to your app**: VAD, TTS synchronization, barge-in cancellation, and transcript alignment must be implemented in the host application.
-- **`AUDIO_BATCH` quadratic cost**: Non-causal audio encoders must re-encode accumulated PCM from the start of the utterance ($O(T^2)$ cumulative work). Prefer `AUDIO_STREAM` or `TEXT_ONLY` for long realtime sessions.
+- **Coupled to `llama.cpp` headers at build time**: While the external C ABI stays stable, `duplex.cpp` links directly against `llama.h` / `mtmd.h`. Rebuild `duplex.cpp` whenever you upgrade `llama.cpp`.
+- **`AUDIO_BATCH` quadratic cost**: Non-causal audio encoders re-encode accumulated PCM from turn start ($O(T^2)$ cumulative work). Prefer `AUDIO_STREAM` or `TEXT_ONLY` for long realtime sessions.
 - **Overkill for standard turn-based chat**: For standard HTTP chat serving or multi-tenant workloads, `llama-server` is simpler and better suited.
 
 ---
