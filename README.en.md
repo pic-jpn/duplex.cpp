@@ -2,7 +2,7 @@
 
 [日本語](README.md)
 
-![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg) ![CMake](https://img.shields.io/badge/CMake-3.18%2B-064F8C.svg) ![C ABI](https://img.shields.io/badge/ABI-Stable%20C%20API%20v1-brightgreen.svg) ![Powered by llama.cpp](https://img.shields.io/badge/Powered%20by-llama.cpp%20%2B%20mtmd-orange.svg)
+![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg) ![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg) ![CMake](https://img.shields.io/badge/CMake-3.18%2B-064F8C.svg) ![C ABI](https://img.shields.io/badge/ABI-Stable%20C%20API%20v1-brightgreen.svg) ![Powered by llama.cpp](https://img.shields.io/badge/Powered%20by-llama.cpp%20%2B%20mtmd-orange.svg)
 
 **`duplex.cpp`** is a thin, **low-level C/C++ ABI shim** built on top of [`llama.cpp`](https://github.com/ggml-org/llama.cpp) + `mtmd` for in-process KV-cache control in **full-duplex voice dialogue** systems.
 
@@ -398,3 +398,9 @@ ctest --test-dir build --output-on-failure
 - **[Moshi (Kyutai Labs)](https://github.com/kyutai-labs/moshi)** — Pioneering end-to-end full-duplex spoken dialogue model and runtime.
 - **[MiniCPM-o](https://github.com/OpenBMB/MiniCPM-o)** / **[Qwen2.5-Omni](https://github.com/QwenLM/Qwen2.5-Omni)** — Omnimodal LLMs supporting realtime speech interaction.
 - **[Voice Activity Projection (VAP)](https://github.com/ErikEkstedt/VoiceActivityProjection)** — Foundational realtime turn-taking and backchannel prediction approach.
+
+---
+
+## License
+
+This project is released under the [MIT License](LICENSE). Commercial use, modification, and redistribution are permitted.

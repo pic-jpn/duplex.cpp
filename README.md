@@ -2,7 +2,7 @@
 
 [English](README.en.md)
 
-![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg) ![CMake](https://img.shields.io/badge/CMake-3.18%2B-064F8C.svg) ![C ABI](https://img.shields.io/badge/ABI-Stable%20C%20API%20v1-brightgreen.svg) ![Powered by llama.cpp](https://img.shields.io/badge/Powered%20by-llama.cpp%20%2B%20mtmd-orange.svg)
+![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg) ![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg) ![CMake](https://img.shields.io/badge/CMake-3.18%2B-064F8C.svg) ![C ABI](https://img.shields.io/badge/ABI-Stable%20C%20API%20v1-brightgreen.svg) ![Powered by llama.cpp](https://img.shields.io/badge/Powered%20by-llama.cpp%20%2B%20mtmd-orange.svg)
 
 **`duplex.cpp`** は、[`llama.cpp`](https://github.com/ggml-org/llama.cpp) + `mtmd`（マルチモーダル拡張）の KV キャッシュをインプロセスで直接制御するための、**全二重（フルデュプレックス）音声対話向け低レベル C/C++ ABI シム**です。
 
@@ -407,3 +407,9 @@ ctest --test-dir build --output-on-failure
 - **[Moshi (Kyutai Labs)](https://github.com/kyutai-labs/moshi)** — End-to-End でのフルデュプレックス音声対話を先駆的に実現したモデル・実装。
 - **[MiniCPM-o](https://github.com/OpenBMB/MiniCPM-o)** / **[Qwen2.5-Omni](https://github.com/QwenLM/Qwen2.5-Omni)** — リアルタイム音声対話に対応する代表的なオムニモーダル LLM 群。
 - **[Voice Activity Projection (VAP)](https://github.com/ErikEkstedt/VoiceActivityProjection)** — リアルタイムなターンテイキング・相槌タイミング予測の代表的アプローチ。
+
+---
+
+## ライセンス
+
+本プロジェクトは [MIT License](LICENSE) の下で公開されています。商用利用・改変・再頒布を含め自由に利用できます。
