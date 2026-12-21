@@ -65,6 +65,7 @@ struct ExtraSlotSpan {
 
 struct AudioSeqState {
     bool active = false;
+    bool stream_closed = false;
     int32_t start_pos = 0;
     int32_t stream_start_pos = 0;
     int32_t last_kv_pos = 0;
@@ -84,6 +85,13 @@ struct TextSeqState {
     int32_t start_pos = 0;
     int32_t body_start_pos = 0;
     std::vector<int32_t> tokens;
+};
+
+struct SeqSamplerState {
+    llama_sampler * sampler = nullptr;
+    float temp = -1.0f;
+    int32_t top_k = -1;
+    uint32_t seed = 0;
 };
 
 } // namespace
@@ -109,15 +117,61 @@ struct duplex_kv_handle {
     // Auto-detected audio-begin marker tokens emitted automatically by mtmd_audio_stream
     std::vector<int32_t> stream_aud_beg_tokens;
 
-    llama_sampler * sampler = nullptr;
-    float sampler_temp = -1.0f;
-    int32_t sampler_top_k = -1;
-    uint32_t sampler_seed = 0;
+    // Independent per-sequence sampler states & owner of the latest ctx logit row
+    std::unordered_map<int32_t, SeqSamplerState> samplers;
+    int32_t last_logit_seq_id = -1;
+
+    // Unified per-handle last error state
+    int32_t last_error = DUPLEX_KV_OK;
+    std::string last_error_msg;
 
     std::unordered_map<int32_t, AudioSeqState> audio_states;
     std::unordered_map<int32_t, TextSeqState> text_states;
     std::unordered_map<int32_t, std::vector<ExtraSlotSpan>> extra_slot_spans;
 };
+
+static void clear_last_error(duplex_kv_handle * h) {
+    if (!h) {
+        return;
+    }
+    h->last_error = DUPLEX_KV_OK;
+    h->last_error_msg.clear();
+}
+
+static void set_last_error(duplex_kv_handle * h, duplex_kv_error code, const std::string & msg) {
+    if (!h) {
+        return;
+    }
+    h->last_error = static_cast<int32_t>(code);
+    h->last_error_msg = msg;
+}
+
+static void free_seq_sampler(duplex_kv_handle * h, int32_t seq_id) {
+    if (!h) {
+        return;
+    }
+    auto it = h->samplers.find(seq_id);
+    if (it != h->samplers.end()) {
+        if (it->second.sampler) {
+            llama_sampler_free(it->second.sampler);
+            it->second.sampler = nullptr;
+        }
+        h->samplers.erase(it);
+    }
+}
+
+static void free_all_samplers(duplex_kv_handle * h) {
+    if (!h) {
+        return;
+    }
+    for (auto & kv : h->samplers) {
+        if (kv.second.sampler) {
+            llama_sampler_free(kv.second.sampler);
+            kv.second.sampler = nullptr;
+        }
+    }
+    h->samplers.clear();
+}
 
 static bool is_valid_seq_id(const duplex_kv_handle * h, int32_t seq_id) {
     return h && h->ctx && seq_id >= 0 &&
@@ -132,6 +186,7 @@ static void free_audio_seq(AudioSeqState & st) {
     st.pcm_accum.clear();
     st.last_encoded_samples = 0;
     st.last_kv_pos = st.start_pos;
+    st.stream_closed = false;
     st.active = false;
 }
 
@@ -145,6 +200,7 @@ static void clear_all_seq_tracking(duplex_kv_handle * h) {
     h->audio_states.clear();
     h->text_states.clear();
     h->extra_slot_spans.clear();
+    h->last_logit_seq_id = -1;
 }
 
 static void prune_extra_spans_for_seq(
@@ -231,6 +287,9 @@ static bool seq_rm_internal(
     }
     const bool ok = llama_memory_seq_rm(h->mem, static_cast<llama_seq_id>(seq_id), p0, p1);
     if (ok) {
+        if (seq_id < 0 || h->last_logit_seq_id == seq_id) {
+            h->last_logit_seq_id = -1;
+        }
         sync_tracking_after_seq_rm(h, seq_id, p0, p1, sync_active_turns);
     }
     return ok;
@@ -341,6 +400,39 @@ static bool has_kv_budget(
     return used_total <= pool_cap && n_tokens <= (pool_cap - used_total);
 }
 
+static bool has_kv_budget_after_rollback(
+    const duplex_kv_handle * h,
+    int32_t seq_id,
+    int32_t rollback_pos,
+    size_t n_tokens,
+    size_t n_pos) {
+    if (!is_valid_seq_id(h, seq_id) || rollback_pos < 0) {
+        return false;
+    }
+    const uint64_t ctx_seq = static_cast<uint64_t>(llama_n_ctx_seq(h->ctx));
+    if (static_cast<uint64_t>(rollback_pos) + static_cast<uint64_t>(n_pos) > ctx_seq) {
+        return false;
+    }
+    const llama_pos pmax = llama_memory_seq_pos_max(h->mem, static_cast<llama_seq_id>(seq_id));
+    const llama_pos pmin_raw = llama_memory_seq_pos_min(h->mem, static_cast<llama_seq_id>(seq_id));
+    const int32_t eff_min = (pmax >= 0 && pmin_raw > 0)
+                                ? std::min<int32_t>(static_cast<int32_t>(pmin_raw), rollback_pos)
+                                : 0;
+    size_t used_before = static_cast<size_t>(std::max<int32_t>(0, rollback_pos - eff_min)) +
+                         extra_slots_for_seq(h, seq_id, eff_min, rollback_pos);
+    size_t pool_cap = static_cast<size_t>(ctx_seq);
+    if (h->kv_unified) {
+        pool_cap = static_cast<size_t>(llama_n_ctx(h->ctx));
+        const int32_t n_seq = static_cast<int32_t>(llama_n_seq_max(h->ctx));
+        for (int32_t s = 0; s < n_seq; ++s) {
+            if (s != seq_id) {
+                used_before += occupied_slots_other_seq(h, s);
+            }
+        }
+    }
+    return used_before <= pool_cap && n_tokens <= (pool_cap - used_before);
+}
+
 static bool tokenize_to_vec(
     duplex_kv_handle * h,
     const char * text,
@@ -397,15 +489,18 @@ static int32_t decode_tokens_internal(
     int32_t seq_id,
     bool need_last_logit) {
     if (!is_valid_seq_id(h, seq_id) || start_pos < 0) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "decode_tokens: invalid seq_id or negative start_pos");
         return -1;
     }
     if (n_tokens <= 0) {
         return start_pos;
     }
     if (!tokens) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "decode_tokens: tokens pointer is null");
         return -1;
     }
     if (!has_kv_budget(h, seq_id, start_pos, static_cast<size_t>(n_tokens), static_cast<size_t>(n_tokens))) {
+        set_last_error(h, DUPLEX_KV_ERR_KV_CAPACITY, "decode_tokens: insufficient KV cache capacity");
         return -1;
     }
 
@@ -439,13 +534,22 @@ static int32_t decode_tokens_internal(
 
         const int32_t rc = llama_decode(h->ctx, batch);
         if (rc != 0) {
-            if (prev_pmax < static_cast<llama_pos>(start_pos)) {
-                seq_rm_internal(h, seq_id, start_pos, -1, false);
+            h->last_logit_seq_id = -1;
+            bool rb_ok = true;
+            if (prev_pmax < static_cast<llama_pos>(start_pos) || offset > 0) {
+                rb_ok = seq_rm_internal(h, seq_id, start_pos, -1, false);
+            }
+            if (!rb_ok) {
+                set_last_error(h, DUPLEX_KV_ERR_ROLLBACK_FAILED,
+                               "decode_tokens: llama_decode failed and partial rollback failed");
+            } else {
+                set_last_error(h, DUPLEX_KV_ERR_DECODE_FAILED, "decode_tokens: llama_decode failed");
             }
             return -1;
         }
         offset += chunk;
     }
+    h->last_logit_seq_id = need_last_logit ? seq_id : -1;
     return start_pos + n_tokens;
 }
 
@@ -457,15 +561,18 @@ static int32_t decode_embd_internal(
     int32_t seq_id,
     bool need_last_logit) {
     if (!is_valid_seq_id(h, seq_id) || start_pos < 0) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "decode_embd: invalid seq_id or negative start_pos");
         return -1;
     }
     if (n_rows <= 0) {
         return start_pos;
     }
     if (!embd_ptr) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "decode_embd: embedding pointer is null");
         return -1;
     }
     if (!has_kv_budget(h, seq_id, start_pos, static_cast<size_t>(n_rows), static_cast<size_t>(n_rows))) {
+        set_last_error(h, DUPLEX_KV_ERR_KV_CAPACITY, "decode_embd: insufficient KV cache capacity");
         return -1;
     }
 
@@ -499,13 +606,22 @@ static int32_t decode_embd_internal(
 
         const int32_t rc = llama_decode(h->ctx, batch);
         if (rc != 0) {
-            if (prev_pmax < static_cast<llama_pos>(start_pos)) {
-                seq_rm_internal(h, seq_id, start_pos, -1, false);
+            h->last_logit_seq_id = -1;
+            bool rb_ok = true;
+            if (prev_pmax < static_cast<llama_pos>(start_pos) || offset > 0) {
+                rb_ok = seq_rm_internal(h, seq_id, start_pos, -1, false);
+            }
+            if (!rb_ok) {
+                set_last_error(h, DUPLEX_KV_ERR_ROLLBACK_FAILED,
+                               "decode_embd: llama_decode failed and partial rollback failed");
+            } else {
+                set_last_error(h, DUPLEX_KV_ERR_DECODE_FAILED, "decode_embd: llama_decode failed");
             }
             return -1;
         }
         offset += chunk;
     }
+    h->last_logit_seq_id = need_last_logit ? seq_id : -1;
     return start_pos + n_rows;
 }
 
@@ -519,6 +635,7 @@ static int32_t eval_audio_batch_reencode(
     }
     mtmd::bitmap_ptr bmp(mtmd_bitmap_init_from_audio(st.pcm_accum.size(), st.pcm_accum.data()));
     if (!bmp) {
+        set_last_error(h, DUPLEX_KV_ERR_MEDIA_FAILED, "audio_batch: failed to create audio bitmap");
         return -5;
     }
     const char * marker = mtmd_get_marker(h->mctx);
@@ -526,6 +643,7 @@ static int32_t eval_audio_batch_reencode(
         marker = mtmd_default_marker();
     }
     if (!marker || !*marker) {
+        set_last_error(h, DUPLEX_KV_ERR_MEDIA_FAILED, "audio_batch: media marker unavailable");
         return -5;
     }
     std::string prompt_with_marker = st.open_prefix;
@@ -541,12 +659,14 @@ static int32_t eval_audio_batch_reencode(
 
     mtmd::input_chunks_ptr chunks(mtmd_input_chunks_init());
     if (!chunks) {
+        set_last_error(h, DUPLEX_KV_ERR_MEDIA_FAILED, "audio_batch: failed to allocate input chunks");
         return -5;
     }
     const mtmd_bitmap * bitmaps[1] = {bmp.get()};
     const int32_t tok_rc = mtmd_tokenize(h->mctx, chunks.get(), &inp, bitmaps, 1);
     bmp.reset();
     if (tok_rc != 0) {
+        set_last_error(h, DUPLEX_KV_ERR_TOKENIZE_FAILED, "audio_batch: mtmd_tokenize failed");
         return -6;
     }
 
@@ -554,41 +674,29 @@ static int32_t eval_audio_batch_reencode(
     const size_t tokens = mtmd_helper_get_n_tokens(chunks.get());
     const llama_pos positions = mtmd_helper_get_n_pos(chunks.get());
     if (!tokens || positions <= 0) {
+        set_last_error(h, DUPLEX_KV_ERR_TOKENIZE_FAILED, "audio_batch: empty tokenized chunks");
         return -6;
     }
-    // Capacity check is evaluated as if KV were rolled back to st.start_pos:
-    const uint64_t ctx_seq = static_cast<uint64_t>(llama_n_ctx_seq(h->ctx));
-    if (static_cast<uint64_t>(st.start_pos) + static_cast<uint64_t>(positions) > ctx_seq) {
-        return -9;
-    }
-    const size_t base_before = static_cast<size_t>(st.start_pos) + extra_slots_for_seq(h, seq_id, 0, st.start_pos);
-    size_t pool_cap = static_cast<size_t>(ctx_seq);
-    size_t used_before = base_before;
-    if (h->kv_unified) {
-        pool_cap = static_cast<size_t>(llama_n_ctx(h->ctx));
-        const int32_t n_seq = static_cast<int32_t>(llama_n_seq_max(h->ctx));
-        for (int32_t s = 0; s < n_seq; ++s) {
-            if (s != seq_id) {
-                used_before += occupied_slots_other_seq(h, s);
-            }
-        }
-    }
-    if (used_before >= pool_cap || tokens > (pool_cap - used_before)) {
+    if (!has_kv_budget_after_rollback(h, seq_id, st.start_pos, tokens, static_cast<size_t>(positions))) {
+        set_last_error(h, DUPLEX_KV_ERR_KV_CAPACITY, "audio_batch: insufficient KV capacity");
         return -9;
     }
     for (size_t i = 0; i < mtmd_input_chunks_size(chunks.get()); ++i) {
         const auto * chunk = mtmd_input_chunks_get(chunks.get(), i);
         if (mtmd_decode_use_non_causal(h->mctx, chunk) &&
             mtmd_input_chunk_get_n_tokens(chunk) > llama_n_ubatch(h->ctx)) {
+            set_last_error(h, DUPLEX_KV_ERR_KV_CAPACITY, "audio_batch: non-causal chunk exceeds n_ubatch");
             return -9;
         }
     }
 
     if (!seq_rm_internal(h, seq_id, st.start_pos, -1, false)) {
+        set_last_error(h, DUPLEX_KV_ERR_ROLLBACK_FAILED, "audio_batch: failed to rollback prior audio KV");
         return -4;
     }
 
     llama_pos new_n_past = static_cast<llama_pos>(st.start_pos);
+    h->last_logit_seq_id = -1;
     const int32_t eval_rc = mtmd_helper_eval_chunks(
         h->mctx,
         h->ctx,
@@ -599,9 +707,13 @@ static int32_t eval_audio_batch_reencode(
         false,
         &new_n_past);
     if (eval_rc != 0 || new_n_past <= static_cast<llama_pos>(st.start_pos)) {
-        seq_rm_internal(h, seq_id, st.start_pos, -1, false);
+        const bool rb_ok = seq_rm_internal(h, seq_id, st.start_pos, -1, false);
         st.last_encoded_samples = 0;
         st.last_kv_pos = st.start_pos;
+        set_last_error(h,
+                       rb_ok ? DUPLEX_KV_ERR_DECODE_FAILED : DUPLEX_KV_ERR_ROLLBACK_FAILED,
+                       rb_ok ? "audio_batch: mtmd_helper_eval_chunks failed"
+                             : "audio_batch: eval failed and rollback failed");
         return -7;
     }
 
@@ -622,6 +734,37 @@ extern "C" {
 
 DUPLEX_KV_API int32_t duplex_kv_api_version(void) {
     return DUPLEX_KV_SHIM_API_VERSION;
+}
+
+DUPLEX_KV_API void duplex_kv_set_global_log_enabled(int32_t enabled) {
+    try {
+        if (enabled != 0) {
+            llama_log_set(nullptr, nullptr);
+            mtmd_log_set(nullptr, nullptr);
+        } else {
+            llama_log_set(noop_log_cb, nullptr);
+            mtmd_log_set(noop_log_cb, nullptr);
+        }
+    } catch (...) {
+    }
+}
+
+DUPLEX_KV_API int32_t duplex_kv_get_last_error(duplex_kv_handle * h) {
+    if (!h) {
+        return static_cast<int32_t>(DUPLEX_KV_ERR_INVALID_ARG);
+    }
+    return h->last_error;
+}
+
+DUPLEX_KV_API const char * duplex_kv_get_last_error_message(duplex_kv_handle * h) {
+    if (!h) {
+        return "invalid handle";
+    }
+    return h->last_error_msg.c_str();
+}
+
+DUPLEX_KV_API void duplex_kv_clear_last_error(duplex_kv_handle * h) {
+    clear_last_error(h);
 }
 
 DUPLEX_KV_API duplex_kv_create_params duplex_kv_create_params_default(void) {
@@ -653,14 +796,6 @@ DUPLEX_KV_API duplex_kv_handle * duplex_kv_create_ex(
 
     duplex_kv_handle * h = nullptr;
     try {
-        if (params->verbose) {
-            llama_log_set(nullptr, nullptr);
-            mtmd_log_set(nullptr, nullptr);
-        } else {
-            llama_log_set(noop_log_cb, nullptr);
-            mtmd_log_set(noop_log_cb, nullptr);
-        }
-
         ensure_backends_loaded(params->backend_dir);
 
         h = new duplex_kv_handle();
@@ -803,6 +938,7 @@ DUPLEX_KV_API duplex_kv_handle * duplex_kv_create_ex(
 
         const int32_t max_sec = (params->max_audio_batch_sec > 0) ? params->max_audio_batch_sec : 60;
         h->max_audio_batch_samples = static_cast<size_t>(h->sample_rate) * static_cast<size_t>(max_sec);
+        clear_last_error(h);
         return h;
     } catch (const std::exception & e) {
         set_err(err_buf, err_buf_len, std::string("Exception in duplex_kv_create: ") + e.what());
@@ -844,10 +980,7 @@ DUPLEX_KV_API void duplex_kv_destroy(duplex_kv_handle * h) {
     }
     try {
         clear_all_seq_tracking(h);
-        if (h->sampler) {
-            llama_sampler_free(h->sampler);
-            h->sampler = nullptr;
-        }
+        free_all_samplers(h);
         if (h->mctx) {
             mtmd_free(h->mctx);
             h->mctx = nullptr;
@@ -1010,25 +1143,41 @@ DUPLEX_KV_API int32_t duplex_kv_is_eog(duplex_kv_handle * h, int32_t token_id) {
 
 DUPLEX_KV_API void duplex_kv_memory_clear(duplex_kv_handle * h) {
     if (!h || !h->mem) {
+        if (h) {
+            set_last_error(h, DUPLEX_KV_ERR_INVALID_STATE, "memory_clear: context memory unavailable");
+        }
         return;
     }
+    clear_last_error(h);
     try {
         clear_all_seq_tracking(h);
+        free_all_samplers(h);
         llama_memory_clear(h->mem, true);
     } catch (...) {
+        set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "memory_clear: exception caught");
     }
 }
 
 DUPLEX_KV_API int32_t duplex_kv_seq_rm(duplex_kv_handle * h, int32_t seq_id, int32_t p0, int32_t p1) {
     if (!h || !h->mem) {
+        if (h) {
+            set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "seq_rm: invalid handle or memory");
+        }
         return 0;
     }
+    clear_last_error(h);
     if (seq_id >= 0 && !is_valid_seq_id(h, seq_id)) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "seq_rm: invalid seq_id");
         return 0;
     }
     try {
-        return seq_rm_internal(h, seq_id, p0, p1, true) ? 1 : 0;
+        const bool ok = seq_rm_internal(h, seq_id, p0, p1, true);
+        if (!ok) {
+            set_last_error(h, DUPLEX_KV_ERR_ROLLBACK_FAILED, "seq_rm: llama_memory_seq_rm returned false");
+        }
+        return ok ? 1 : 0;
     } catch (...) {
+        set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "seq_rm: exception caught");
         return 0;
     }
 }
@@ -1047,49 +1196,194 @@ DUPLEX_KV_API int32_t duplex_kv_get_seq_pos_max(duplex_kv_handle * h, int32_t se
     return static_cast<int32_t>(llama_memory_seq_pos_max(h->mem, static_cast<llama_seq_id>(seq_id)));
 }
 
+DUPLEX_KV_API int32_t duplex_kv_get_seq_next_pos(duplex_kv_handle * h, int32_t seq_id) {
+    if (!is_valid_seq_id(h, seq_id) || !h->mem) {
+        return -1;
+    }
+    const llama_pos pmax = llama_memory_seq_pos_max(h->mem, static_cast<llama_seq_id>(seq_id));
+    return (pmax < 0) ? 0 : (static_cast<int32_t>(pmax) + 1);
+}
+
+DUPLEX_KV_API int32_t duplex_kv_get_seq_state(duplex_kv_handle * h, int32_t seq_id) {
+    if (!is_valid_seq_id(h, seq_id)) {
+        return static_cast<int32_t>(DUPLEX_KV_SEQ_INVALID);
+    }
+    const auto aud_it = h->audio_states.find(seq_id);
+    if (aud_it != h->audio_states.end() && aud_it->second.active) {
+        return static_cast<int32_t>(DUPLEX_KV_SEQ_AUDIO_ACTIVE);
+    }
+    const auto txt_it = h->text_states.find(seq_id);
+    if (txt_it != h->text_states.end() && txt_it->second.active) {
+        return static_cast<int32_t>(DUPLEX_KV_SEQ_TEXT_ACTIVE);
+    }
+    return static_cast<int32_t>(DUPLEX_KV_SEQ_IDLE);
+}
+
 DUPLEX_KV_API int32_t duplex_kv_get_seq_remaining(
     duplex_kv_handle * h,
     int32_t seq_id,
     int32_t current_pos) {
     if (!is_valid_seq_id(h, seq_id) || !h->mem || current_pos < 0) {
+        if (h) {
+            set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "get_seq_remaining: invalid seq_id or current_pos");
+        }
         return -1;
     }
+    clear_last_error(h);
     try {
         const size_t rem = get_remaining_kv_slots(h, seq_id, current_pos);
         return static_cast<int32_t>(std::min<size_t>(rem, static_cast<size_t>(std::numeric_limits<int32_t>::max())));
     } catch (...) {
+        set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "get_seq_remaining: exception caught");
         return -1;
     }
 }
 
+namespace {
+constexpr uint32_t kSnapMagic   = 0x53585044u; // "DPXS"
+constexpr uint32_t kSnapVersion = 1u;
+constexpr size_t   kSnapHeaderFixedBytes = sizeof(uint32_t) * 3 + sizeof(uint64_t); // magic + ver + n_spans + raw_len
+constexpr size_t   kSnapSpanBytes        = sizeof(int32_t) * 2 + sizeof(uint64_t);  // start_pos + end_pos + extra_slots
+} // namespace
+
 DUPLEX_KV_API size_t duplex_kv_state_seq_size(duplex_kv_handle * h, int32_t seq_id) {
     if (!is_valid_seq_id(h, seq_id)) {
+        if (h) {
+            set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "state_seq_size: invalid seq_id");
+        }
         return 0;
     }
+    clear_last_error(h);
     try {
-        return llama_state_seq_get_size(h->ctx, static_cast<llama_seq_id>(seq_id));
+        const size_t raw_size = llama_state_seq_get_size(h->ctx, static_cast<llama_seq_id>(seq_id));
+        if (raw_size == 0) {
+            return 0;
+        }
+        size_t n_spans = 0;
+        auto sp_it = h->extra_slot_spans.find(seq_id);
+        if (sp_it != h->extra_slot_spans.end()) {
+            n_spans = sp_it->second.size();
+        }
+        return kSnapHeaderFixedBytes + n_spans * kSnapSpanBytes + raw_size;
     } catch (...) {
+        set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "state_seq_size: exception caught");
         return 0;
     }
 }
 
 DUPLEX_KV_API size_t duplex_kv_state_seq_save(duplex_kv_handle * h, int32_t seq_id, uint8_t * dst, size_t size) {
     if (!is_valid_seq_id(h, seq_id) || !dst || size == 0) {
+        if (h) {
+            set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "state_seq_save: invalid argument");
+        }
         return 0;
     }
+    clear_last_error(h);
     try {
-        return llama_state_seq_get_data(h->ctx, dst, size, static_cast<llama_seq_id>(seq_id));
+        const std::vector<ExtraSlotSpan> * spans_ptr = nullptr;
+        auto sp_it = h->extra_slot_spans.find(seq_id);
+        if (sp_it != h->extra_slot_spans.end()) {
+            spans_ptr = &sp_it->second;
+        }
+        const uint32_t n_spans = spans_ptr ? static_cast<uint32_t>(spans_ptr->size()) : 0u;
+        const size_t header_bytes = kSnapHeaderFixedBytes + static_cast<size_t>(n_spans) * kSnapSpanBytes;
+        const size_t raw_req = llama_state_seq_get_size(h->ctx, static_cast<llama_seq_id>(seq_id));
+        if (raw_req == 0 || size < header_bytes + raw_req) {
+            set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "state_seq_save: destination buffer too small or state unavailable");
+            return 0;
+        }
+        const size_t written = llama_state_seq_get_data(
+            h->ctx, dst + header_bytes, size - header_bytes, static_cast<llama_seq_id>(seq_id));
+        if (written == 0) {
+            set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "state_seq_save: failed to serialize sequence state");
+            return 0;
+        }
+        size_t off = 0;
+        const uint32_t magic = kSnapMagic;
+        const uint32_t ver = kSnapVersion;
+        const uint64_t raw_len = static_cast<uint64_t>(written);
+        std::memcpy(dst + off, &magic, sizeof(magic));
+        off += sizeof(magic);
+        std::memcpy(dst + off, &ver, sizeof(ver));
+        off += sizeof(ver);
+        std::memcpy(dst + off, &n_spans, sizeof(n_spans));
+        off += sizeof(n_spans);
+        std::memcpy(dst + off, &raw_len, sizeof(raw_len));
+        off += sizeof(raw_len);
+        if (spans_ptr) {
+            for (const ExtraSlotSpan & sp : *spans_ptr) {
+                const uint64_t ex = static_cast<uint64_t>(sp.extra_slots);
+                std::memcpy(dst + off, &sp.start_pos, sizeof(sp.start_pos));
+                off += sizeof(sp.start_pos);
+                std::memcpy(dst + off, &sp.end_pos, sizeof(sp.end_pos));
+                off += sizeof(sp.end_pos);
+                std::memcpy(dst + off, &ex, sizeof(ex));
+                off += sizeof(ex);
+            }
+        }
+        return header_bytes + written;
     } catch (...) {
+        set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "state_seq_save: exception caught");
         return 0;
     }
 }
 
 DUPLEX_KV_API size_t duplex_kv_state_seq_load(duplex_kv_handle * h, int32_t seq_id, const uint8_t * src, size_t size) {
     if (!is_valid_seq_id(h, seq_id) || !src || size == 0) {
+        if (h) {
+            set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "state_seq_load: invalid argument");
+        }
         return 0;
     }
+    clear_last_error(h);
     try {
-        const size_t loaded = llama_state_seq_set_data(h->ctx, src, size, static_cast<llama_seq_id>(seq_id));
+        bool has_envelope = false;
+        std::vector<ExtraSlotSpan> restored_spans;
+        const uint8_t * raw_src = src;
+        size_t raw_size = size;
+        size_t header_bytes = 0;
+
+        if (size >= kSnapHeaderFixedBytes) {
+            uint32_t magic = 0;
+            uint32_t ver = 0;
+            std::memcpy(&magic, src, sizeof(magic));
+            std::memcpy(&ver, src + sizeof(uint32_t), sizeof(ver));
+            if (magic == kSnapMagic && ver == kSnapVersion) {
+                uint32_t n_spans = 0;
+                uint64_t raw_len = 0;
+                std::memcpy(&n_spans, src + sizeof(uint32_t) * 2, sizeof(n_spans));
+                std::memcpy(&raw_len, src + sizeof(uint32_t) * 3, sizeof(raw_len));
+                const uint64_t spans_bytes = static_cast<uint64_t>(n_spans) * static_cast<uint64_t>(kSnapSpanBytes);
+                if (spans_bytes > static_cast<uint64_t>(size - kSnapHeaderFixedBytes)) {
+                    set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "state_seq_load: corrupt snapshot span header");
+                    return 0;
+                }
+                header_bytes = kSnapHeaderFixedBytes + static_cast<size_t>(spans_bytes);
+                if (raw_len == 0 || raw_len > static_cast<uint64_t>(size - header_bytes)) {
+                    set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "state_seq_load: corrupt snapshot payload length");
+                    return 0;
+                }
+                restored_spans.reserve(n_spans);
+                size_t off = kSnapHeaderFixedBytes;
+                for (uint32_t i = 0; i < n_spans; ++i) {
+                    ExtraSlotSpan sp;
+                    uint64_t ex = 0;
+                    std::memcpy(&sp.start_pos, src + off, sizeof(sp.start_pos));
+                    off += sizeof(sp.start_pos);
+                    std::memcpy(&sp.end_pos, src + off, sizeof(sp.end_pos));
+                    off += sizeof(sp.end_pos);
+                    std::memcpy(&ex, src + off, sizeof(ex));
+                    off += sizeof(ex);
+                    sp.extra_slots = static_cast<size_t>(ex);
+                    restored_spans.push_back(sp);
+                }
+                raw_src = src + header_bytes;
+                raw_size = static_cast<size_t>(raw_len);
+                has_envelope = true;
+            }
+        }
+
+        const size_t loaded = llama_state_seq_set_data(h->ctx, raw_src, raw_size, static_cast<llama_seq_id>(seq_id));
         if (loaded > 0) {
             auto aud_it = h->audio_states.find(seq_id);
             if (aud_it != h->audio_states.end()) {
@@ -1100,10 +1394,21 @@ DUPLEX_KV_API size_t duplex_kv_state_seq_load(duplex_kv_handle * h, int32_t seq_
                 txt_it->second.tokens.clear();
                 txt_it->second.active = false;
             }
-            h->extra_slot_spans.erase(seq_id);
+            if (has_envelope && !restored_spans.empty()) {
+                h->extra_slot_spans[seq_id] = std::move(restored_spans);
+            } else {
+                h->extra_slot_spans.erase(seq_id);
+            }
+            if (h->last_logit_seq_id == seq_id) {
+                h->last_logit_seq_id = -1;
+            }
+            return has_envelope ? (header_bytes + loaded) : loaded;
+        } else {
+            set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "state_seq_load: failed to restore sequence state");
+            return 0;
         }
-        return loaded;
     } catch (...) {
+        set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "state_seq_load: exception caught");
         return 0;
     }
 }
@@ -1118,9 +1423,11 @@ DUPLEX_KV_API int32_t duplex_kv_decode_tokens(
     if (!h || !h->ctx) {
         return -1;
     }
+    clear_last_error(h);
     try {
         return decode_tokens_internal(h, tokens, n_tokens, start_pos, seq_id, need_last_logit != 0);
     } catch (...) {
+        set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "decode_tokens: exception caught");
         return -1;
     }
 }
@@ -1131,16 +1438,22 @@ DUPLEX_KV_API int32_t duplex_kv_get_logits_subset(
     int32_t n_ids,
     float * out_logits) {
     if (!h || !h->ctx || !h->vocab || !token_ids || !out_logits || n_ids <= 0) {
+        if (h) {
+            set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "get_logits_subset: invalid argument");
+        }
         return -1;
     }
+    clear_last_error(h);
     const float * logits = llama_get_logits_ith(h->ctx, -1);
     if (!logits) {
+        set_last_error(h, DUPLEX_KV_ERR_NO_LOGITS, "get_logits_subset: no logits available");
         return -2;
     }
     const int32_t n_vocab = llama_vocab_n_tokens(h->vocab);
     for (int32_t i = 0; i < n_ids; ++i) {
         const int32_t tid = token_ids[i];
         if (tid < 0 || tid >= n_vocab) {
+            set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "get_logits_subset: token_id out of vocab range");
             return -3;
         }
         out_logits[i] = logits[tid];
@@ -1148,70 +1461,105 @@ DUPLEX_KV_API int32_t duplex_kv_get_logits_subset(
     return 0;
 }
 
-DUPLEX_KV_API int32_t duplex_kv_sample_next(
+DUPLEX_KV_API int32_t duplex_kv_sample_next_seq(
     duplex_kv_handle * h,
+    int32_t seq_id,
     float temperature,
     int32_t top_k,
     uint32_t seed) {
-    if (!h || !h->ctx) {
+    if (!is_valid_seq_id(h, seq_id)) {
+        if (h) {
+            set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "sample_next_seq: invalid handle or seq_id");
+        }
         return -1;
     }
+    clear_last_error(h);
     if (!llama_get_logits_ith(h->ctx, -1)) {
+        set_last_error(h, DUPLEX_KV_ERR_NO_LOGITS, "sample_next_seq: no logits available");
+        return -2;
+    }
+    if (h->last_logit_seq_id != seq_id) {
+        set_last_error(h, DUPLEX_KV_ERR_NO_LOGITS,
+                       "sample_next_seq: last decoded logits do not belong to requested seq_id");
         return -2;
     }
     try {
         const float temp_q = (temperature <= 0.05f) ? 0.0f : std::round(temperature * 1000.0f) / 1000.0f;
         const int32_t k_q = std::max<int32_t>(1, top_k);
-        const bool seed_changed = (seed != h->sampler_seed);
+        SeqSamplerState & ss = h->samplers[seq_id];
+        const bool seed_changed = (seed != ss.seed);
 
-        if (!h->sampler || h->sampler_temp != temp_q || h->sampler_top_k != k_q || seed_changed) {
-            if (h->sampler) {
-                llama_sampler_free(h->sampler);
-                h->sampler = nullptr;
+        if (!ss.sampler || ss.temp != temp_q || ss.top_k != k_q || seed_changed) {
+            if (ss.sampler) {
+                llama_sampler_free(ss.sampler);
+                ss.sampler = nullptr;
             }
             const uint32_t eff_seed = (seed != 0) ? seed : LLAMA_DEFAULT_SEED;
             llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
             sparams.no_perf = true;
-            h->sampler = llama_sampler_chain_init(sparams);
-            if (!h->sampler) {
+            ss.sampler = llama_sampler_chain_init(sparams);
+            if (!ss.sampler) {
+                set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "sample_next_seq: failed to initialize sampler chain");
                 return -1;
             }
             if (temp_q <= 0.0f) {
-                llama_sampler_chain_add(h->sampler, llama_sampler_init_greedy());
+                llama_sampler_chain_add(ss.sampler, llama_sampler_init_greedy());
             } else {
-                llama_sampler_chain_add(h->sampler, llama_sampler_init_top_k(k_q));
-                llama_sampler_chain_add(h->sampler, llama_sampler_init_temp(temp_q));
-                llama_sampler_chain_add(h->sampler, llama_sampler_init_dist(eff_seed));
+                llama_sampler_chain_add(ss.sampler, llama_sampler_init_top_k(k_q));
+                llama_sampler_chain_add(ss.sampler, llama_sampler_init_temp(temp_q));
+                llama_sampler_chain_add(ss.sampler, llama_sampler_init_dist(eff_seed));
             }
-            h->sampler_temp = temp_q;
-            h->sampler_top_k = k_q;
-            h->sampler_seed = seed;
+            ss.temp = temp_q;
+            ss.top_k = k_q;
+            ss.seed = seed;
         }
 
-        return static_cast<int32_t>(llama_sampler_sample(h->sampler, h->ctx, -1));
+        return static_cast<int32_t>(llama_sampler_sample(ss.sampler, h->ctx, -1));
     } catch (...) {
+        set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "sample_next_seq: exception caught");
         return -1;
     }
 }
 
-DUPLEX_KV_API int32_t duplex_kv_sample_next_biased(
+DUPLEX_KV_API int32_t duplex_kv_sample_next(
     duplex_kv_handle * h,
+    float temperature,
+    int32_t top_k,
+    uint32_t seed) {
+    const int32_t target_seq = (h && h->last_logit_seq_id >= 0) ? h->last_logit_seq_id : 0;
+    return duplex_kv_sample_next_seq(h, target_seq, temperature, top_k, seed);
+}
+
+DUPLEX_KV_API int32_t duplex_kv_sample_next_biased_seq(
+    duplex_kv_handle * h,
+    int32_t seq_id,
     float temperature,
     int32_t top_k,
     uint32_t seed,
     const int32_t * bias_token_ids,
     const float * bias_values,
     int32_t n_biases) {
-    if (!h || !h->ctx || !h->vocab) {
+    if (!is_valid_seq_id(h, seq_id) || !h->vocab) {
+        if (h) {
+            set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "sample_next_biased_seq: invalid handle or seq_id");
+        }
         return -1;
     }
+    clear_last_error(h);
     if (n_biases < 0 || (n_biases > 0 && (!bias_token_ids || !bias_values))) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "sample_next_biased_seq: invalid bias arrays");
         return -1;
     }
     if (n_biases == 0) {
-        return duplex_kv_sample_next(h, temperature, top_k, seed);
+        return duplex_kv_sample_next_seq(h, seq_id, temperature, top_k, seed);
     }
     if (!llama_get_logits_ith(h->ctx, -1)) {
+        set_last_error(h, DUPLEX_KV_ERR_NO_LOGITS, "sample_next_biased_seq: no logits available");
+        return -2;
+    }
+    if (h->last_logit_seq_id != seq_id) {
+        set_last_error(h, DUPLEX_KV_ERR_NO_LOGITS,
+                       "sample_next_biased_seq: last decoded logits do not belong to requested seq_id");
         return -2;
     }
     try {
@@ -1225,7 +1573,7 @@ DUPLEX_KV_API int32_t duplex_kv_sample_next_biased(
             }
         }
         if (biases.empty()) {
-            return duplex_kv_sample_next(h, temperature, top_k, seed);
+            return duplex_kv_sample_next_seq(h, seq_id, temperature, top_k, seed);
         }
 
         const float temp_q = (temperature <= 0.05f) ? 0.0f : std::round(temperature * 1000.0f) / 1000.0f;
@@ -1236,6 +1584,7 @@ DUPLEX_KV_API int32_t duplex_kv_sample_next_biased(
         sparams.no_perf = true;
         llama_sampler * chain = llama_sampler_chain_init(sparams);
         if (!chain) {
+            set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "sample_next_biased_seq: failed to init sampler chain");
             return -1;
         }
         llama_sampler_chain_add(
@@ -1252,8 +1601,39 @@ DUPLEX_KV_API int32_t duplex_kv_sample_next_biased(
         llama_sampler_free(chain);
         return sampled;
     } catch (...) {
+        set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "sample_next_biased_seq: exception caught");
         return -1;
     }
+}
+
+DUPLEX_KV_API int32_t duplex_kv_sample_next_biased(
+    duplex_kv_handle * h,
+    float temperature,
+    int32_t top_k,
+    uint32_t seed,
+    const int32_t * bias_token_ids,
+    const float * bias_values,
+    int32_t n_biases) {
+    const int32_t target_seq = (h && h->last_logit_seq_id >= 0) ? h->last_logit_seq_id : 0;
+    return duplex_kv_sample_next_biased_seq(
+        h, target_seq, temperature, top_k, seed, bias_token_ids, bias_values, n_biases);
+}
+
+DUPLEX_KV_API int32_t duplex_kv_sampler_reset(duplex_kv_handle * h, int32_t seq_id) {
+    if (!h || !h->ctx) {
+        return -1;
+    }
+    clear_last_error(h);
+    if (seq_id < 0) {
+        free_all_samplers(h);
+        return 0;
+    }
+    if (!is_valid_seq_id(h, seq_id)) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "sampler_reset: invalid seq_id");
+        return -1;
+    }
+    free_seq_sampler(h, seq_id);
+    return 0;
 }
 
 DUPLEX_KV_API int32_t duplex_kv_image_rgb(
@@ -1263,15 +1643,22 @@ DUPLEX_KV_API int32_t duplex_kv_image_rgb(
     const uint8_t * rgb,
     int32_t width,
     int32_t height) {
+    if (!h) {
+        return -1;
+    }
+    clear_last_error(h);
     if (!is_valid_seq_id(h, seq_id) || !rgb || current_pos < 0 ||
         static_cast<uint32_t>(current_pos) >= llama_n_ctx_seq(h->ctx)) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "image_rgb: invalid seq_id, buffer, or current_pos");
         return -1;
     }
     if (!duplex_kv_supports_vision(h)) {
+        set_last_error(h, DUPLEX_KV_ERR_UNSUPPORTED, "image_rgb: vision is not supported");
         return -2;
     }
     constexpr int32_t max_dim = 4096;
     if (width <= 0 || height <= 0 || width > max_dim || height > max_dim) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "image_rgb: width/height out of [1, 4096]");
         return -3;
     }
     // A later sync could roll back the image along with the tracked suffix.
@@ -1279,6 +1666,7 @@ DUPLEX_KV_API int32_t duplex_kv_image_rgb(
     const auto text = h->text_states.find(seq_id);
     if ((audio != h->audio_states.end() && audio->second.active) ||
         (text != h->text_states.end() && text->second.active)) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_STATE, "image_rgb: cannot append image during active audio/text turn");
         return -1;
     }
 
@@ -1286,6 +1674,7 @@ DUPLEX_KV_API int32_t duplex_kv_image_rgb(
         mtmd_input_text input = {};
         input.text = mtmd_get_marker(h->mctx);
         if (!input.text || !*input.text) {
+            set_last_error(h, DUPLEX_KV_ERR_MEDIA_FAILED, "image_rgb: media marker unavailable");
             return -4;
         }
         input.text_len = std::strlen(input.text);
@@ -1293,10 +1682,12 @@ DUPLEX_KV_API int32_t duplex_kv_image_rgb(
         mtmd::bitmap_ptr bitmap(mtmd_bitmap_init(width, height, rgb));
         mtmd::input_chunks_ptr chunks(mtmd_input_chunks_init());
         if (!bitmap || !chunks) {
+            set_last_error(h, DUPLEX_KV_ERR_MEDIA_FAILED, "image_rgb: failed to allocate bitmap or chunks");
             return -4;
         }
         const mtmd_bitmap * bitmaps[] = {bitmap.get()};
         if (mtmd_tokenize(h->mctx, chunks.get(), &input, bitmaps, 1) != 0) {
+            set_last_error(h, DUPLEX_KV_ERR_TOKENIZE_FAILED, "image_rgb: mtmd_tokenize failed");
             return -5;
         }
         bitmap.reset();
@@ -1306,21 +1697,28 @@ DUPLEX_KV_API int32_t duplex_kv_image_rgb(
         const llama_pos positions = mtmd_helper_get_n_pos(chunks.get());
         if (!tokens || positions <= 0 ||
             !has_kv_budget(h, seq_id, current_pos, tokens, static_cast<size_t>(positions))) {
+            set_last_error(h, DUPLEX_KV_ERR_KV_CAPACITY, "image_rgb: insufficient KV capacity");
             return -6;
         }
         for (size_t i = 0; i < mtmd_input_chunks_size(chunks.get()); ++i) {
             const auto * chunk = mtmd_input_chunks_get(chunks.get(), i);
             if (mtmd_decode_use_non_causal(h->mctx, chunk) &&
                 mtmd_input_chunk_get_n_tokens(chunk) > llama_n_ubatch(h->ctx)) {
+                set_last_error(h, DUPLEX_KV_ERR_KV_CAPACITY, "image_rgb: non-causal image chunk exceeds n_ubatch");
                 return -6;
             }
         }
 
         llama_pos next = current_pos;
+        h->last_logit_seq_id = -1;
         if (mtmd_helper_eval_chunks(h->mctx, h->ctx, chunks.get(), current_pos,
                                     seq_id, llama_n_batch(h->ctx), false, &next) != 0 ||
             next <= current_pos) {
-            seq_rm_internal(h, seq_id, current_pos, -1, false);
+            const bool rb_ok = seq_rm_internal(h, seq_id, current_pos, -1, false);
+            set_last_error(h,
+                           rb_ok ? DUPLEX_KV_ERR_DECODE_FAILED : DUPLEX_KV_ERR_ROLLBACK_FAILED,
+                           rb_ok ? "image_rgb: mtmd_helper_eval_chunks failed"
+                                 : "image_rgb: eval failed and rollback failed");
             return -7;
         }
         if (tokens > static_cast<size_t>(positions)) {
@@ -1329,7 +1727,11 @@ DUPLEX_KV_API int32_t duplex_kv_image_rgb(
         }
         return static_cast<int32_t>(next);
     } catch (...) {
-        seq_rm_internal(h, seq_id, current_pos, -1, false);
+        const bool rb_ok = seq_rm_internal(h, seq_id, current_pos, -1, false);
+        set_last_error(h,
+                       rb_ok ? DUPLEX_KV_ERR_INTERNAL : DUPLEX_KV_ERR_ROLLBACK_FAILED,
+                       rb_ok ? "image_rgb: exception caught"
+                             : "image_rgb: exception caught and rollback failed");
         return -7;
     }
 }
@@ -1340,12 +1742,22 @@ DUPLEX_KV_API int32_t duplex_kv_audio_begin(
     int32_t start_pos,
     int32_t step_ms,
     const char * audio_open_prefix) {
-    if (!h || !h->mctx || !mtmd_support_audio(h->mctx) || !is_valid_seq_id(h, seq_id) ||
+    if (!h) {
+        return -1;
+    }
+    clear_last_error(h);
+    if (!h->mctx || !mtmd_support_audio(h->mctx)) {
+        set_last_error(h, DUPLEX_KV_ERR_UNSUPPORTED, "audio_begin: audio input is not supported");
+        return -1;
+    }
+    if (!is_valid_seq_id(h, seq_id) ||
         start_pos < 0 || static_cast<uint32_t>(start_pos) >= llama_n_ctx_seq(h->ctx)) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "audio_begin: invalid seq_id or start_pos");
         return -1;
     }
     const auto txt_it = h->text_states.find(seq_id);
     if (txt_it != h->text_states.end() && txt_it->second.active) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_STATE, "audio_begin: text turn is already active on seq_id");
         return -1;
     }
 
@@ -1364,6 +1776,7 @@ DUPLEX_KV_API int32_t duplex_kv_audio_begin(
             if (!st.open_prefix.empty()) {
                 std::vector<int32_t> toks;
                 if (!tokenize_to_vec(h, st.open_prefix.c_str(), static_cast<int32_t>(st.open_prefix.size()), false, true, toks)) {
+                    set_last_error(h, DUPLEX_KV_ERR_TOKENIZE_FAILED, "audio_begin: failed to tokenize open prefix");
                     return -2;
                 }
                 // Deduplicate trailing audio-begin marker if caller included it in audio_open_prefix,
@@ -1386,19 +1799,26 @@ DUPLEX_KV_API int32_t duplex_kv_audio_begin(
             sparams.step_ms = st.step_ms;
             st.stream = mtmd_audio_stream_init(h->mctx, sparams);
             if (!st.stream) {
+                bool rb_ok = true;
                 if (cur_pos > start_pos) {
-                    seq_rm_internal(h, seq_id, start_pos, -1, false);
+                    rb_ok = seq_rm_internal(h, seq_id, start_pos, -1, false);
                 }
+                set_last_error(h,
+                               rb_ok ? DUPLEX_KV_ERR_MEDIA_FAILED : DUPLEX_KV_ERR_ROLLBACK_FAILED,
+                               rb_ok ? "audio_begin: mtmd_audio_stream_init failed"
+                                     : "audio_begin: stream init failed and prefix rollback failed");
                 return -3;
             }
             st.stream_start_pos = cur_pos;
             st.last_kv_pos = cur_pos;
+            st.stream_closed = false;
             st.active = true;
             return cur_pos;
         }
 
         // Re-encode mode: audio_open_prefix + media marker will be evaluated together on sync
         st.pcm_accum.reserve(static_cast<size_t>(h->sample_rate * 8));
+        st.stream_closed = false;
         st.active = true;
         return start_pos;
     } catch (...) {
@@ -1406,6 +1826,7 @@ DUPLEX_KV_API int32_t duplex_kv_audio_begin(
         if (it != h->audio_states.end()) {
             free_audio_seq(it->second);
         }
+        set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "audio_begin: exception caught");
         return -3;
     }
 }
@@ -1420,26 +1841,43 @@ DUPLEX_KV_API int32_t duplex_kv_audio_push_and_sync(
     if (out_n_rows) {
         *out_n_rows = 0;
     }
-    if (!h || !h->mctx || !is_valid_seq_id(h, seq_id) || current_pos < 0 || n_samples < 0 ||
-        (n_samples > 0 && !pcm_f32)) {
+    if (!h) {
+        return -1;
+    }
+    clear_last_error(h);
+    if (!h->mctx || !is_valid_seq_id(h, seq_id) || current_pos < 0 ||
+        static_cast<uint32_t>(current_pos) > llama_n_ctx_seq(h->ctx) ||
+        n_samples < 0 || (n_samples > 0 && !pcm_f32)) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "audio_push_and_sync: invalid argument or current_pos");
         return -1;
     }
     auto it = h->audio_states.find(seq_id);
     if (it == h->audio_states.end() || !it->second.active) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_STATE, "audio_push_and_sync: audio turn is not active");
         return -2;
     }
     AudioSeqState & st = it->second;
+    if (st.stream_closed) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_STATE, "audio_push_and_sync: audio stream already closed by end_stream flush");
+        return -2;
+    }
 
     try {
         if (h->support_stream) {
             if (!st.stream) {
+                set_last_error(h, DUPLEX_KV_ERR_INVALID_STATE, "audio_push_and_sync: stream handle is null");
                 return -3;
+            }
+            if (current_pos < st.stream_start_pos) {
+                set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "audio_push_and_sync: current_pos precedes stream_start_pos");
+                return -1;
             }
             if (pcm_f32 && n_samples > 0) {
                 mtmd_audio_stream_push(st.stream, pcm_f32, static_cast<size_t>(n_samples));
             }
             const int32_t n_rows = mtmd_audio_stream_step(st.stream, LLAMA_TOKEN_NULL);
             if (n_rows < -1) {
+                set_last_error(h, DUPLEX_KV_ERR_MEDIA_FAILED, "audio_push_and_sync: mtmd_audio_stream_step failed");
                 return -8;
             }
             if (n_rows <= 0) {
@@ -1448,6 +1886,7 @@ DUPLEX_KV_API int32_t duplex_kv_audio_push_and_sync(
             int32_t decode_pos = current_pos;
             if (mtmd_audio_stream_is_seq_start(st.stream) && decode_pos > st.stream_start_pos) {
                 if (!seq_rm_internal(h, seq_id, st.stream_start_pos, -1, false)) {
+                    set_last_error(h, DUPLEX_KV_ERR_ROLLBACK_FAILED, "audio_push_and_sync: failed to rollback to stream_start_pos");
                     return -4;
                 }
                 decode_pos = st.stream_start_pos;
@@ -1466,8 +1905,13 @@ DUPLEX_KV_API int32_t duplex_kv_audio_push_and_sync(
         }
 
         // Mode 2: Non-causal re-encode fallback (validate capacity -> rollback to st.start_pos -> eval)
+        if (current_pos < st.start_pos) {
+            set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "audio_push_and_sync: current_pos precedes audio start_pos");
+            return -1;
+        }
         if (pcm_f32 && n_samples > 0) {
             if (st.pcm_accum.size() + static_cast<size_t>(n_samples) > h->max_audio_batch_samples) {
+                set_last_error(h, DUPLEX_KV_ERR_KV_CAPACITY, "audio_push_and_sync: max_audio_batch_sec cap exceeded");
                 return -8;
             }
             st.pcm_accum.insert(st.pcm_accum.end(), pcm_f32, pcm_f32 + n_samples);
@@ -1479,6 +1923,7 @@ DUPLEX_KV_API int32_t duplex_kv_audio_push_and_sync(
         }
         return eval_audio_batch_reencode(h, seq_id, st, out_n_rows);
     } catch (...) {
+        set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "audio_push_and_sync: exception caught");
         return -7;
     }
 }
@@ -1492,21 +1937,40 @@ DUPLEX_KV_API int32_t duplex_kv_audio_flush(
     if (out_n_rows) {
         *out_n_rows = 0;
     }
-    if (!h || !h->mctx || !is_valid_seq_id(h, seq_id) || current_pos < 0) {
+    if (!h) {
+        return -1;
+    }
+    clear_last_error(h);
+    if (!h->mctx || !is_valid_seq_id(h, seq_id) || current_pos < 0 ||
+        static_cast<uint32_t>(current_pos) > llama_n_ctx_seq(h->ctx)) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "audio_flush: invalid argument or current_pos");
         return -1;
     }
     auto it = h->audio_states.find(seq_id);
     if (it == h->audio_states.end() || !it->second.active) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_STATE, "audio_flush: audio turn is not active");
         return -2;
     }
     AudioSeqState & st = it->second;
+    if (st.stream_closed) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_STATE, "audio_flush: audio stream already closed");
+        return -2;
+    }
 
     try {
         if (h->support_stream) {
             if (!st.stream) {
+                set_last_error(h, DUPLEX_KV_ERR_INVALID_STATE, "audio_flush: stream handle is null");
                 return -3;
             }
+            if (current_pos < st.stream_start_pos) {
+                set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "audio_flush: current_pos precedes stream_start_pos");
+                return -1;
+            }
             if (mtmd_audio_stream_flush(st.stream, end_stream != 0) == 1) {
+                if (end_stream != 0) {
+                    st.stream_closed = true;
+                }
                 return current_pos;
             }
             int32_t cur = current_pos;
@@ -1514,6 +1978,7 @@ DUPLEX_KV_API int32_t duplex_kv_audio_flush(
             while (true) {
                 const int32_t n_rows = mtmd_audio_stream_step(st.stream, LLAMA_TOKEN_NULL);
                 if (n_rows < -1) {
+                    set_last_error(h, DUPLEX_KV_ERR_MEDIA_FAILED, "audio_flush: mtmd_audio_stream_step failed");
                     return -8;
                 }
                 if (n_rows <= 0) {
@@ -1521,6 +1986,7 @@ DUPLEX_KV_API int32_t duplex_kv_audio_flush(
                 }
                 if (mtmd_audio_stream_is_seq_start(st.stream) && cur > st.stream_start_pos) {
                     if (!seq_rm_internal(h, seq_id, st.stream_start_pos, -1, false)) {
+                        set_last_error(h, DUPLEX_KV_ERR_ROLLBACK_FAILED, "audio_flush: failed to rollback to stream_start_pos");
                         return -4;
                     }
                     cur = st.stream_start_pos;
@@ -1535,17 +2001,32 @@ DUPLEX_KV_API int32_t duplex_kv_audio_flush(
                 total_rows += n_rows;
             }
             st.last_kv_pos = cur;
+            if (end_stream != 0) {
+                st.stream_closed = true;
+            }
             if (out_n_rows) {
                 *out_n_rows = total_rows;
             }
             return cur;
         }
 
+        if (current_pos < st.start_pos) {
+            set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "audio_flush: current_pos precedes audio start_pos");
+            return -1;
+        }
         if (st.pcm_accum.size() <= st.last_encoded_samples) {
+            if (end_stream != 0) {
+                st.stream_closed = true;
+            }
             return current_pos;
         }
-        return eval_audio_batch_reencode(h, seq_id, st, out_n_rows);
+        const int32_t res = eval_audio_batch_reencode(h, seq_id, st, out_n_rows);
+        if (res >= 0 && end_stream != 0) {
+            st.stream_closed = true;
+        }
+        return res;
     } catch (...) {
+        set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "audio_flush: exception caught");
         return -7;
     }
 }
@@ -1554,12 +2035,18 @@ DUPLEX_KV_API void duplex_kv_audio_end(duplex_kv_handle * h, int32_t seq_id) {
     if (!h) {
         return;
     }
+    clear_last_error(h);
+    if (!is_valid_seq_id(h, seq_id)) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "audio_end: invalid seq_id");
+        return;
+    }
     try {
         auto it = h->audio_states.find(seq_id);
         if (it != h->audio_states.end()) {
             free_audio_seq(it->second);
         }
     } catch (...) {
+        set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "audio_end: exception caught");
     }
 }
 
@@ -1568,12 +2055,18 @@ DUPLEX_KV_API int32_t duplex_kv_text_begin(
     int32_t seq_id,
     int32_t start_pos,
     const char * text_open_prefix) {
-    if (!h || !h->ctx || !h->vocab || !is_valid_seq_id(h, seq_id) ||
+    if (!h) {
+        return -1;
+    }
+    clear_last_error(h);
+    if (!h->ctx || !h->vocab || !is_valid_seq_id(h, seq_id) ||
         start_pos < 0 || static_cast<uint32_t>(start_pos) >= llama_n_ctx_seq(h->ctx)) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "text_begin: invalid seq_id or start_pos");
         return -1;
     }
     const auto aud_it = h->audio_states.find(seq_id);
     if (aud_it != h->audio_states.end() && aud_it->second.active) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_STATE, "text_begin: audio turn is already active on seq_id");
         return -1;
     }
 
@@ -1588,6 +2081,7 @@ DUPLEX_KV_API int32_t duplex_kv_text_begin(
         if (text_open_prefix && text_open_prefix[0] != '\0') {
             std::vector<int32_t> toks;
             if (!tokenize_to_vec(h, text_open_prefix, -1, false, true, toks)) {
+                set_last_error(h, DUPLEX_KV_ERR_TOKENIZE_FAILED, "text_begin: failed to tokenize open prefix");
                 return -2;
             }
             if (!toks.empty()) {
@@ -1606,6 +2100,7 @@ DUPLEX_KV_API int32_t duplex_kv_text_begin(
             it->second.tokens.clear();
             it->second.active = false;
         }
+        set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "text_begin: exception caught");
         return -2;
     }
 }
@@ -1624,20 +2119,32 @@ DUPLEX_KV_API int32_t duplex_kv_text_sync(
     if (out_n_decoded) {
         *out_n_decoded = 0;
     }
-    if (!h || !h->ctx || !h->vocab || !h->mem || !is_valid_seq_id(h, seq_id) || current_pos < 0) {
+    if (!h) {
+        return -1;
+    }
+    clear_last_error(h);
+    if (!h->ctx || !h->vocab || !h->mem || !is_valid_seq_id(h, seq_id) ||
+        current_pos < 0 || static_cast<uint32_t>(current_pos) > llama_n_ctx_seq(h->ctx)) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "text_sync: invalid seq_id or current_pos");
         return -1;
     }
     auto it = h->text_states.find(seq_id);
     if (it == h->text_states.end() || !it->second.active) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_STATE, "text_sync: text turn is not active");
         return -2;
     }
     TextSeqState & st = it->second;
+    if (current_pos < st.body_start_pos) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "text_sync: current_pos precedes text body_start_pos");
+        return -1;
+    }
 
     try {
         std::vector<int32_t> new_tokens;
         if (utf8_text && text_len != 0) {
             // parse_special=false so user ASR text never injects control tokens
             if (!tokenize_to_vec(h, utf8_text, text_len, false, false, new_tokens)) {
+                set_last_error(h, DUPLEX_KV_ERR_TOKENIZE_FAILED, "text_sync: failed to tokenize text");
                 return -3;
             }
         }
@@ -1665,15 +2172,18 @@ DUPLEX_KV_API int32_t duplex_kv_text_sync(
 
         const int32_t n_tail = static_cast<int32_t>(new_tokens.size() - lcp);
 
-        // Pre-validate that keep_end_pos + n_tail fits in KV budget before rolling back diverged suffix
-        const uint64_t ctx_seq = static_cast<uint64_t>(llama_n_ctx_seq(h->ctx));
-        if (static_cast<uint64_t>(keep_end_pos) + static_cast<uint64_t>(n_tail) > ctx_seq) {
+        // Pre-validate full KV budget (including kv_unified cross-sequence & M-RoPE slots)
+        // BEFORE rolling back the diverged suffix so overflow never destroys prior KV.
+        if (!has_kv_budget_after_rollback(
+                h, seq_id, keep_end_pos, static_cast<size_t>(n_tail), static_cast<size_t>(n_tail))) {
+            set_last_error(h, DUPLEX_KV_ERR_KV_CAPACITY, "text_sync: insufficient KV capacity");
             return -5;
         }
 
         // Roll back only the diverged suffix (or any trailing probe tokens beyond keep_end_pos)
         if (current_pos > keep_end_pos || st.tokens.size() > lcp || kv_has_tail) {
             if (!seq_rm_internal(h, seq_id, keep_end_pos, -1, false)) {
+                set_last_error(h, DUPLEX_KV_ERR_ROLLBACK_FAILED, "text_sync: failed to rollback diverged suffix");
                 return -4;
             }
             // Keep st.tokens synchronized with KV immediately in case tail decode fails below
@@ -1700,12 +2210,18 @@ DUPLEX_KV_API int32_t duplex_kv_text_sync(
         }
         return new_pos;
     } catch (...) {
+        set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "text_sync: exception caught");
         return -5;
     }
 }
 
 DUPLEX_KV_API void duplex_kv_text_end(duplex_kv_handle * h, int32_t seq_id) {
     if (!h) {
+        return;
+    }
+    clear_last_error(h);
+    if (!is_valid_seq_id(h, seq_id)) {
+        set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "text_end: invalid seq_id");
         return;
     }
     try {
@@ -1715,6 +2231,7 @@ DUPLEX_KV_API void duplex_kv_text_end(duplex_kv_handle * h, int32_t seq_id) {
             it->second.active = false;
         }
     } catch (...) {
+        set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "text_end: exception caught");
     }
 }
 
