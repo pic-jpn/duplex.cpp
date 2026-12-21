@@ -8,7 +8,9 @@ extern "C" {
 #endif
 
 #if defined(_WIN32)
-#  if defined(DUPLEX_KV_SHIM_BUILD)
+#  if defined(DUPLEX_KV_SHIM_STATIC)
+#    define DUPLEX_KV_API
+#  elif defined(DUPLEX_KV_SHIM_BUILD)
 #    define DUPLEX_KV_API __declspec(dllexport)
 #  else
 #    define DUPLEX_KV_API __declspec(dllimport)
@@ -24,6 +26,53 @@ typedef enum duplex_kv_input_mode {
     DUPLEX_KV_INPUT_AUDIO_BATCH  = 1,
     DUPLEX_KV_INPUT_AUDIO_STREAM = 2
 } duplex_kv_input_mode;
+
+/*
+ * Unified error codes reported via duplex_kv_get_last_error().
+ * Existing function return conventions (ABI v1) are preserved for backwards
+ * compatibility; callers can inspect duplex_kv_get_last_error() and
+ * duplex_kv_get_last_error_message() after any API call (including void and
+ * size_t functions).
+ */
+typedef enum duplex_kv_error {
+    DUPLEX_KV_OK                  = 0,
+    DUPLEX_KV_ERR_INVALID_ARG     = -1,
+    DUPLEX_KV_ERR_INVALID_STATE   = -2,
+    DUPLEX_KV_ERR_UNSUPPORTED     = -3,
+    DUPLEX_KV_ERR_NO_LOGITS       = -4,
+    DUPLEX_KV_ERR_KV_CAPACITY     = -5,
+    DUPLEX_KV_ERR_ROLLBACK_FAILED = -6,
+    DUPLEX_KV_ERR_DECODE_FAILED   = -7,
+    DUPLEX_KV_ERR_MEDIA_FAILED    = -8,
+    DUPLEX_KV_ERR_TOKENIZE_FAILED = -9,
+    DUPLEX_KV_ERR_INTERNAL        = -10
+} duplex_kv_error;
+
+/*
+ * Per-sequence turn state model (query via duplex_kv_get_seq_state):
+ *   - DUPLEX_KV_SEQ_IDLE:
+ *       Allows decode_tokens, image_rgb, audio_begin (-> AUDIO_ACTIVE),
+ *       text_begin (-> TEXT_ACTIVE), seq_rm, state_seq_save/load.
+ *   - DUPLEX_KV_SEQ_AUDIO_ACTIVE:
+ *       Allows audio_push_and_sync, audio_flush, audio_end (-> IDLE),
+ *       decode_tokens (e.g. probe), seq_rm, audio_begin (restarts audio turn).
+ *       Rejects text_begin and image_rgb with DUPLEX_KV_ERR_INVALID_STATE.
+ *       Note: after audio_flush(..., end_stream=1, ...), further audio_push_and_sync
+ *       or audio_flush calls are rejected with DUPLEX_KV_ERR_INVALID_STATE until
+ *       audio_end or audio_begin is called.
+ *   - DUPLEX_KV_SEQ_TEXT_ACTIVE:
+ *       Allows text_sync, text_end (-> IDLE), decode_tokens (e.g. probe),
+ *       seq_rm, text_begin (restarts text turn).
+ *       Rejects audio_begin and image_rgb with DUPLEX_KV_ERR_INVALID_STATE.
+ *   - memory_clear / state_seq_load (on success) / seq_rm removing the turn prefix
+ *     automatically return the affected sequence(s) to DUPLEX_KV_SEQ_IDLE.
+ */
+typedef enum duplex_kv_seq_state {
+    DUPLEX_KV_SEQ_INVALID      = -1,
+    DUPLEX_KV_SEQ_IDLE         = 0,
+    DUPLEX_KV_SEQ_AUDIO_ACTIVE = 1,
+    DUPLEX_KV_SEQ_TEXT_ACTIVE  = 2
+} duplex_kv_seq_state;
 
 /*
  * Thread-safety:
@@ -45,11 +94,25 @@ typedef struct duplex_kv_create_params {
     int32_t kv_unified;          /* non-zero shares one n_ctx KV pool across all sequences */
     int32_t image_max_tokens;    /* <= 0 uses model default */
     int32_t max_audio_batch_sec; /* <= 0 defaults to 60s cap for AUDIO_BATCH pcm accumulation */
-    int32_t verbose;
+    int32_t verbose;             /* Kept for ABI compatibility; does NOT mutate global log callbacks. Use duplex_kv_set_global_log_enabled() explicitly. */
 } duplex_kv_create_params;
 
 /* ABI version check */
 DUPLEX_KV_API int32_t duplex_kv_api_version(void);
+
+/*
+ * Explicit process-wide llama.cpp / mtmd log control.
+ * Unlike earlier versions, duplex_kv_create_ex() never mutates global log
+ * callbacks automatically so multiple handles or co-resident llama.cpp users
+ * in the same process are unaffected. Call this explicitly during process
+ * initialization if you wish to silence (0) or restore default (non-zero) logs.
+ */
+DUPLEX_KV_API void duplex_kv_set_global_log_enabled(int32_t enabled);
+
+/* Unified per-handle error inspection (safe to call after any API, including void functions) */
+DUPLEX_KV_API int32_t duplex_kv_get_last_error(duplex_kv_handle * h);
+DUPLEX_KV_API const char * duplex_kv_get_last_error_message(duplex_kv_handle * h);
+DUPLEX_KV_API void duplex_kv_clear_last_error(duplex_kv_handle * h);
 
 /* Lifecycle */
 DUPLEX_KV_API duplex_kv_create_params duplex_kv_create_params_default(void);
@@ -132,6 +195,17 @@ DUPLEX_KV_API int32_t duplex_kv_seq_rm(duplex_kv_handle * h, int32_t seq_id, int
 DUPLEX_KV_API int32_t duplex_kv_get_seq_pos_min(duplex_kv_handle * h, int32_t seq_id);
 DUPLEX_KV_API int32_t duplex_kv_get_seq_pos_max(duplex_kv_handle * h, int32_t seq_id);
 /*
+ * Returns the next free position for seq_id (0 if empty, else pos_max + 1),
+ * or -1 on invalid handle/seq_id.
+ */
+DUPLEX_KV_API int32_t duplex_kv_get_seq_next_pos(duplex_kv_handle * h, int32_t seq_id);
+/*
+ * Returns the current turn state of seq_id (duplex_kv_seq_state):
+ * DUPLEX_KV_SEQ_IDLE (0), DUPLEX_KV_SEQ_AUDIO_ACTIVE (1),
+ * DUPLEX_KV_SEQ_TEXT_ACTIVE (2), or DUPLEX_KV_SEQ_INVALID (-1).
+ */
+DUPLEX_KV_API int32_t duplex_kv_get_seq_state(duplex_kv_handle * h, int32_t seq_id);
+/*
  * Returns estimated remaining KV slots for seq_id at current_pos, accounting for
  * M-RoPE extra slots (where n_tokens > n_pos) and kv_unified shared-pool occupancy.
  * Returns negative on invalid arguments.
@@ -161,7 +235,7 @@ DUPLEX_KV_API int32_t duplex_kv_get_logits_subset(
     float * out_logits);
 
 /*
- * Sample next token from the last computed logit row.
+ * Sample next token from the last computed logit row (uses default seq_id = 0 sampler).
  * Returns sampled token ID (>= 0), or negative on error (-1 invalid handle, -2 no logits available).
  */
 DUPLEX_KV_API int32_t duplex_kv_sample_next(
@@ -171,7 +245,18 @@ DUPLEX_KV_API int32_t duplex_kv_sample_next(
     uint32_t seed);
 
 /*
- * Sample next token with additive logit biases (e.g., negative values to penalize/suppress tokens).
+ * Per-sequence sampling with independent RNG/sampler state per seq_id.
+ * Returns sampled token ID (>= 0), or negative on error (-1 invalid arg/handle, -2 no logits available).
+ */
+DUPLEX_KV_API int32_t duplex_kv_sample_next_seq(
+    duplex_kv_handle * h,
+    int32_t seq_id,
+    float temperature,
+    int32_t top_k,
+    uint32_t seed);
+
+/*
+ * Sample next token with additive logit biases (uses default seq_id = 0 sampler).
  * bias_values[i] is added directly to logits[bias_token_ids[i]] before top-k / temperature sampling.
  */
 DUPLEX_KV_API int32_t duplex_kv_sample_next_biased(
@@ -182,6 +267,25 @@ DUPLEX_KV_API int32_t duplex_kv_sample_next_biased(
     const int32_t * bias_token_ids,
     const float * bias_values,
     int32_t n_biases);
+
+/*
+ * Per-sequence biased sampling with independent RNG/sampler state per seq_id.
+ */
+DUPLEX_KV_API int32_t duplex_kv_sample_next_biased_seq(
+    duplex_kv_handle * h,
+    int32_t seq_id,
+    float temperature,
+    int32_t top_k,
+    uint32_t seed,
+    const int32_t * bias_token_ids,
+    const float * bias_values,
+    int32_t n_biases);
+
+/*
+ * Reset/free sampler state for seq_id (or all sequences if seq_id < 0).
+ * Returns 0 on success, or negative on invalid handle/seq_id.
+ */
+DUPLEX_KV_API int32_t duplex_kv_sampler_reset(duplex_kv_handle * h, int32_t seq_id);
 
 /*
  * Append one image at the next free position, outside an active audio/text turn.
