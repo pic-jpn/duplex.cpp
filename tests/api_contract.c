@@ -145,11 +145,26 @@ static void test_per_sequence_sampler_independence(void) {
     int32_t tok = 15;
     CHECK(duplex_kv_decode_tokens(h, &tok, 1, 0, 0, 1) == 1);
 
+    // Logits belong to seq 0: sampling seq 1 must be rejected (prevents cross-seq logit mixup)
+    CHECK(duplex_kv_sample_next_seq(h, 1, 0.8f, 16, 42) == -2);
+    CHECK(duplex_kv_get_last_error(h) == DUPLEX_KV_ERR_NO_LOGITS);
+    int32_t b_id = 10;
+    float b_val = -10.0f;
+    CHECK(duplex_kv_sample_next_biased_seq(h, 1, 0.8f, 16, 42, &b_id, &b_val, 1) == -2);
+    CHECK(duplex_kv_get_last_error(h) == DUPLEX_KV_ERR_NO_LOGITS);
+
     // Advance seq 0 sampler multiple times with seed=42
     int32_t s0_first = duplex_kv_sample_next_seq(h, 0, 0.8f, 16, 42);
     int32_t s0_second = duplex_kv_sample_next_seq(h, 0, 0.8f, 16, 42);
     int32_t s0_third = duplex_kv_sample_next_seq(h, 0, 0.8f, 16, 42);
     CHECK(s0_first >= 0 && s0_second >= 0 && s0_third >= 0);
+
+    // Now decode identical token on seq 1 -> logits now belong to seq 1, NOT seq 0
+    CHECK(duplex_kv_decode_tokens(h, &tok, 1, 0, 1, 1) == 1);
+    CHECK(duplex_kv_sample_next_seq(h, 0, 0.8f, 16, 42) == -2);
+    CHECK(duplex_kv_get_last_error(h) == DUPLEX_KV_ERR_NO_LOGITS);
+    CHECK(duplex_kv_sample_next_biased_seq(h, 0, 0.8f, 16, 42, &b_id, &b_val, 1) == -2);
+    CHECK(duplex_kv_get_last_error(h) == DUPLEX_KV_ERR_NO_LOGITS);
 
     // seq 1 with the same seed=42 must have completely independent RNG state
     int32_t s1_first = duplex_kv_sample_next_seq(h, 1, 0.8f, 16, 42);
@@ -157,10 +172,17 @@ static void test_per_sequence_sampler_independence(void) {
     CHECK(s1_first == s0_first);
     CHECK(s1_second == s0_second);
 
-    // Resetting seq 0 reproduces the sequence without disturbing seq 1
+    // Resetting seq 0 reproduces seq 0's sequence after re-decoding on seq 0, without disturbing seq 1
     CHECK(duplex_kv_sampler_reset(h, 0) == 0);
+    CHECK(duplex_kv_decode_tokens(h, &tok, 1, 1, 0, 1) == 2);
     CHECK(duplex_kv_sample_next_seq(h, 0, 0.8f, 16, 42) == s0_first);
+    CHECK(duplex_kv_decode_tokens(h, &tok, 1, 1, 1, 1) == 2);
     CHECK(duplex_kv_sample_next_seq(h, 1, 0.8f, 16, 42) == s0_third);
+
+    // Rolling back seq 1 invalidates seq 1's logits
+    CHECK(duplex_kv_seq_rm(h, 1, 1, -1) == 1);
+    CHECK(duplex_kv_sample_next_seq(h, 1, 0.8f, 16, 42) == -2);
+    CHECK(duplex_kv_get_last_error(h) == DUPLEX_KV_ERR_NO_LOGITS);
 
     // Invalid seq_id rejected
     CHECK(duplex_kv_sample_next_seq(h, 5, 0.8f, 16, 42) == -1);
@@ -408,12 +430,61 @@ static void test_kv_rollback_semantics(void) {
     printf("[PASS] test_kv_rollback_semantics\n");
 }
 
+static void test_mrope_image_state_snapshot_roundtrip(void) {
+    mock_engine_reset();
+    duplex_kv_handle * h = create_mock_handle(64, 32, 2, 1, 1, 0);
+    CHECK(h != NULL);
+
+    // seq 0: 4 text tokens + 1 M-RoPE image (4 positions, 16 KV slots -> 12 extra slots)
+    // Total occupied on seq 0 = 20 slots out of 64 unified pool -> 44 remaining
+    int32_t pfx[4] = {20, 21, 22, 23};
+    CHECK(duplex_kv_decode_tokens(h, pfx, 4, 0, 0, 0) == 4);
+    uint8_t rgb[8 * 8 * 3] = {0};
+    int32_t next_pos = duplex_kv_image_rgb(h, 0, 4, rgb, 8, 8);
+    CHECK(next_pos == 8);
+    CHECK(duplex_kv_get_seq_remaining(h, 0, next_pos) == 64 - 20);
+    CHECK(duplex_kv_get_seq_remaining(h, 1, 0) == 64 - 20);
+
+    // Save snapshot of seq 0 (must preserve M-RoPE extra_slot_spans)
+    uint8_t snap[4096];
+    const size_t req = duplex_kv_state_seq_size(h, 0);
+    CHECK(req > 0 && req <= sizeof(snap));
+    const size_t saved = duplex_kv_state_seq_save(h, 0, snap, sizeof(snap));
+    CHECK(saved == req);
+
+    // Wipe everything and verify pool is empty (64 remaining)
+    duplex_kv_memory_clear(h);
+    CHECK(duplex_kv_get_seq_remaining(h, 0, 0) == 64);
+
+    // Restore seq 0 snapshot
+    CHECK(duplex_kv_state_seq_load(h, 0, snap, saved) == saved);
+    CHECK(duplex_kv_get_seq_next_pos(h, 0) == 8);
+    // Remaining capacity MUST reflect the restored 12 M-RoPE extra slots (44, NOT 56!)
+    CHECK(duplex_kv_get_seq_remaining(h, 0, 8) == 64 - 20);
+    CHECK(duplex_kv_get_seq_remaining(h, 1, 0) == 64 - 20);
+
+    // Trying to decode 45 tokens on seq 1 must be rejected as KV_CAPACITY (since only 44 remain)
+    int32_t big[45];
+    for (int i = 0; i < 45; ++i) big[i] = 30;
+    CHECK(duplex_kv_decode_tokens(h, big, 45, 0, 1, 0) < 0);
+    CHECK(duplex_kv_get_last_error(h) == DUPLEX_KV_ERR_KV_CAPACITY);
+    // Exactly 44 tokens must fit cleanly
+    CHECK(duplex_kv_decode_tokens(h, big, 44, 0, 1, 0) == 44);
+    CHECK(duplex_kv_get_seq_remaining(h, 0, 8) == 0);
+    CHECK(duplex_kv_get_seq_remaining(h, 1, 44) == 0);
+
+    duplex_kv_destroy(h);
+    CHECK(mock_engine_get_active_context_count() == 0);
+    printf("[PASS] test_mrope_image_state_snapshot_roundtrip\n");
+}
+
 int main(void) {
     test_global_log_isolation();
     test_unified_error_and_state_model();
     test_per_sequence_sampler_independence();
     test_fault_injection_and_kv_unified_safety();
     test_kv_rollback_semantics();
+    test_mrope_image_state_snapshot_roundtrip();
     printf("ALL API CONTRACT TESTS PASSED.\n");
     return 0;
 }

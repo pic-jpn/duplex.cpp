@@ -246,7 +246,9 @@ DUPLEX_KV_API int32_t duplex_kv_sample_next(
 
 /*
  * Per-sequence sampling with independent RNG/sampler state per seq_id.
- * Returns sampled token ID (>= 0), or negative on error (-1 invalid arg/handle, -2 no logits available).
+ * Verifies that the latest computed logit row belongs to seq_id; returns -2
+ * (DUPLEX_KV_ERR_NO_LOGITS) if no logits are available or if the last decode
+ * with logits belonged to another sequence.
  */
 DUPLEX_KV_API int32_t duplex_kv_sample_next_seq(
     duplex_kv_handle * h,

@@ -528,7 +528,8 @@ size_t llama_state_seq_get_size(struct llama_context * ctx, llama_seq_id seq_id)
         return 0;
     }
     const size_t n = ctx->mem.seq_cells[seq_id].size();
-    return sizeof(uint32_t) + n * (sizeof(llama_pos) + sizeof(int32_t));
+    const size_t n_extra = ctx->mem.seq_extra_cells[seq_id].size();
+    return sizeof(uint32_t) * 2 + (n + n_extra) * (sizeof(llama_pos) + sizeof(int32_t));
 }
 
 size_t llama_state_seq_get_data(struct llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id) {
@@ -537,11 +538,21 @@ size_t llama_state_seq_get_data(struct llama_context * ctx, uint8_t * dst, size_
         return 0;
     }
     const auto & cells = ctx->mem.seq_cells[seq_id];
-    uint32_t count = static_cast<uint32_t>(cells.size());
+    const auto & extra = ctx->mem.seq_extra_cells[seq_id];
+    const uint32_t count = static_cast<uint32_t>(cells.size());
+    const uint32_t extra_count = static_cast<uint32_t>(extra.size());
     size_t off = 0;
     std::memcpy(dst + off, &count, sizeof(count));
     off += sizeof(count);
+    std::memcpy(dst + off, &extra_count, sizeof(extra_count));
+    off += sizeof(extra_count);
     for (const auto & kv : cells) {
+        std::memcpy(dst + off, &kv.first, sizeof(kv.first));
+        off += sizeof(kv.first);
+        std::memcpy(dst + off, &kv.second, sizeof(kv.second));
+        off += sizeof(kv.second);
+    }
+    for (const auto & kv : extra) {
         std::memcpy(dst + off, &kv.first, sizeof(kv.first));
         off += sizeof(kv.first);
         std::memcpy(dst + off, &kv.second, sizeof(kv.second));
@@ -551,15 +562,20 @@ size_t llama_state_seq_get_data(struct llama_context * ctx, uint8_t * dst, size_
 }
 
 size_t llama_state_seq_set_data(struct llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id) {
-    if (!ctx || !src || size < sizeof(uint32_t) || seq_id < 0 ||
+    if (!ctx || !src || size < sizeof(uint32_t) * 2 || seq_id < 0 ||
         static_cast<uint32_t>(seq_id) >= ctx->mem.n_seq_max) {
         return 0;
     }
     uint32_t count = 0;
+    uint32_t extra_count = 0;
     size_t off = 0;
     std::memcpy(&count, src + off, sizeof(count));
     off += sizeof(count);
-    const size_t expected = sizeof(uint32_t) + static_cast<size_t>(count) * (sizeof(llama_pos) + sizeof(int32_t));
+    std::memcpy(&extra_count, src + off, sizeof(extra_count));
+    off += sizeof(extra_count);
+    const size_t expected =
+        sizeof(uint32_t) * 2 + (static_cast<size_t>(count) + static_cast<size_t>(extra_count)) *
+                                   (sizeof(llama_pos) + sizeof(int32_t));
     if (size < expected) {
         return 0;
     }
@@ -573,6 +589,15 @@ size_t llama_state_seq_set_data(struct llama_context * ctx, const uint8_t * src,
         std::memcpy(&val, src + off, sizeof(val));
         off += sizeof(val);
         ctx->mem.seq_cells[seq_id][pos] = val;
+    }
+    for (uint32_t i = 0; i < extra_count; ++i) {
+        llama_pos pos = 0;
+        int32_t val = 0;
+        std::memcpy(&pos, src + off, sizeof(pos));
+        off += sizeof(pos);
+        std::memcpy(&val, src + off, sizeof(val));
+        off += sizeof(val);
+        ctx->mem.seq_extra_cells[seq_id][pos] = val;
     }
     return off;
 }

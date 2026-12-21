@@ -117,8 +117,9 @@ struct duplex_kv_handle {
     // Auto-detected audio-begin marker tokens emitted automatically by mtmd_audio_stream
     std::vector<int32_t> stream_aud_beg_tokens;
 
-    // Independent per-sequence sampler states
+    // Independent per-sequence sampler states & owner of the latest ctx logit row
     std::unordered_map<int32_t, SeqSamplerState> samplers;
+    int32_t last_logit_seq_id = -1;
 
     // Unified per-handle last error state
     int32_t last_error = DUPLEX_KV_OK;
@@ -199,6 +200,7 @@ static void clear_all_seq_tracking(duplex_kv_handle * h) {
     h->audio_states.clear();
     h->text_states.clear();
     h->extra_slot_spans.clear();
+    h->last_logit_seq_id = -1;
 }
 
 static void prune_extra_spans_for_seq(
@@ -285,6 +287,9 @@ static bool seq_rm_internal(
     }
     const bool ok = llama_memory_seq_rm(h->mem, static_cast<llama_seq_id>(seq_id), p0, p1);
     if (ok) {
+        if (seq_id < 0 || h->last_logit_seq_id == seq_id) {
+            h->last_logit_seq_id = -1;
+        }
         sync_tracking_after_seq_rm(h, seq_id, p0, p1, sync_active_turns);
     }
     return ok;
@@ -529,6 +534,7 @@ static int32_t decode_tokens_internal(
 
         const int32_t rc = llama_decode(h->ctx, batch);
         if (rc != 0) {
+            h->last_logit_seq_id = -1;
             bool rb_ok = true;
             if (prev_pmax < static_cast<llama_pos>(start_pos) || offset > 0) {
                 rb_ok = seq_rm_internal(h, seq_id, start_pos, -1, false);
@@ -543,6 +549,7 @@ static int32_t decode_tokens_internal(
         }
         offset += chunk;
     }
+    h->last_logit_seq_id = need_last_logit ? seq_id : -1;
     return start_pos + n_tokens;
 }
 
@@ -599,6 +606,7 @@ static int32_t decode_embd_internal(
 
         const int32_t rc = llama_decode(h->ctx, batch);
         if (rc != 0) {
+            h->last_logit_seq_id = -1;
             bool rb_ok = true;
             if (prev_pmax < static_cast<llama_pos>(start_pos) || offset > 0) {
                 rb_ok = seq_rm_internal(h, seq_id, start_pos, -1, false);
@@ -613,6 +621,7 @@ static int32_t decode_embd_internal(
         }
         offset += chunk;
     }
+    h->last_logit_seq_id = need_last_logit ? seq_id : -1;
     return start_pos + n_rows;
 }
 
@@ -687,6 +696,7 @@ static int32_t eval_audio_batch_reencode(
     }
 
     llama_pos new_n_past = static_cast<llama_pos>(st.start_pos);
+    h->last_logit_seq_id = -1;
     const int32_t eval_rc = mtmd_helper_eval_chunks(
         h->mctx,
         h->ctx,
@@ -1229,6 +1239,13 @@ DUPLEX_KV_API int32_t duplex_kv_get_seq_remaining(
     }
 }
 
+namespace {
+constexpr uint32_t kSnapMagic   = 0x53585044u; // "DPXS"
+constexpr uint32_t kSnapVersion = 1u;
+constexpr size_t   kSnapHeaderFixedBytes = sizeof(uint32_t) * 3 + sizeof(uint64_t); // magic + ver + n_spans + raw_len
+constexpr size_t   kSnapSpanBytes        = sizeof(int32_t) * 2 + sizeof(uint64_t);  // start_pos + end_pos + extra_slots
+} // namespace
+
 DUPLEX_KV_API size_t duplex_kv_state_seq_size(duplex_kv_handle * h, int32_t seq_id) {
     if (!is_valid_seq_id(h, seq_id)) {
         if (h) {
@@ -1238,7 +1255,16 @@ DUPLEX_KV_API size_t duplex_kv_state_seq_size(duplex_kv_handle * h, int32_t seq_
     }
     clear_last_error(h);
     try {
-        return llama_state_seq_get_size(h->ctx, static_cast<llama_seq_id>(seq_id));
+        const size_t raw_size = llama_state_seq_get_size(h->ctx, static_cast<llama_seq_id>(seq_id));
+        if (raw_size == 0) {
+            return 0;
+        }
+        size_t n_spans = 0;
+        auto sp_it = h->extra_slot_spans.find(seq_id);
+        if (sp_it != h->extra_slot_spans.end()) {
+            n_spans = sp_it->second.size();
+        }
+        return kSnapHeaderFixedBytes + n_spans * kSnapSpanBytes + raw_size;
     } catch (...) {
         set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "state_seq_size: exception caught");
         return 0;
@@ -1254,11 +1280,48 @@ DUPLEX_KV_API size_t duplex_kv_state_seq_save(duplex_kv_handle * h, int32_t seq_
     }
     clear_last_error(h);
     try {
-        const size_t written = llama_state_seq_get_data(h->ctx, dst, size, static_cast<llama_seq_id>(seq_id));
+        const std::vector<ExtraSlotSpan> * spans_ptr = nullptr;
+        auto sp_it = h->extra_slot_spans.find(seq_id);
+        if (sp_it != h->extra_slot_spans.end()) {
+            spans_ptr = &sp_it->second;
+        }
+        const uint32_t n_spans = spans_ptr ? static_cast<uint32_t>(spans_ptr->size()) : 0u;
+        const size_t header_bytes = kSnapHeaderFixedBytes + static_cast<size_t>(n_spans) * kSnapSpanBytes;
+        const size_t raw_req = llama_state_seq_get_size(h->ctx, static_cast<llama_seq_id>(seq_id));
+        if (raw_req == 0 || size < header_bytes + raw_req) {
+            set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "state_seq_save: destination buffer too small or state unavailable");
+            return 0;
+        }
+        const size_t written = llama_state_seq_get_data(
+            h->ctx, dst + header_bytes, size - header_bytes, static_cast<llama_seq_id>(seq_id));
         if (written == 0) {
             set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "state_seq_save: failed to serialize sequence state");
+            return 0;
         }
-        return written;
+        size_t off = 0;
+        const uint32_t magic = kSnapMagic;
+        const uint32_t ver = kSnapVersion;
+        const uint64_t raw_len = static_cast<uint64_t>(written);
+        std::memcpy(dst + off, &magic, sizeof(magic));
+        off += sizeof(magic);
+        std::memcpy(dst + off, &ver, sizeof(ver));
+        off += sizeof(ver);
+        std::memcpy(dst + off, &n_spans, sizeof(n_spans));
+        off += sizeof(n_spans);
+        std::memcpy(dst + off, &raw_len, sizeof(raw_len));
+        off += sizeof(raw_len);
+        if (spans_ptr) {
+            for (const ExtraSlotSpan & sp : *spans_ptr) {
+                const uint64_t ex = static_cast<uint64_t>(sp.extra_slots);
+                std::memcpy(dst + off, &sp.start_pos, sizeof(sp.start_pos));
+                off += sizeof(sp.start_pos);
+                std::memcpy(dst + off, &sp.end_pos, sizeof(sp.end_pos));
+                off += sizeof(sp.end_pos);
+                std::memcpy(dst + off, &ex, sizeof(ex));
+                off += sizeof(ex);
+            }
+        }
+        return header_bytes + written;
     } catch (...) {
         set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "state_seq_save: exception caught");
         return 0;
@@ -1274,7 +1337,53 @@ DUPLEX_KV_API size_t duplex_kv_state_seq_load(duplex_kv_handle * h, int32_t seq_
     }
     clear_last_error(h);
     try {
-        const size_t loaded = llama_state_seq_set_data(h->ctx, src, size, static_cast<llama_seq_id>(seq_id));
+        bool has_envelope = false;
+        std::vector<ExtraSlotSpan> restored_spans;
+        const uint8_t * raw_src = src;
+        size_t raw_size = size;
+        size_t header_bytes = 0;
+
+        if (size >= kSnapHeaderFixedBytes) {
+            uint32_t magic = 0;
+            uint32_t ver = 0;
+            std::memcpy(&magic, src, sizeof(magic));
+            std::memcpy(&ver, src + sizeof(uint32_t), sizeof(ver));
+            if (magic == kSnapMagic && ver == kSnapVersion) {
+                uint32_t n_spans = 0;
+                uint64_t raw_len = 0;
+                std::memcpy(&n_spans, src + sizeof(uint32_t) * 2, sizeof(n_spans));
+                std::memcpy(&raw_len, src + sizeof(uint32_t) * 3, sizeof(raw_len));
+                const uint64_t spans_bytes = static_cast<uint64_t>(n_spans) * static_cast<uint64_t>(kSnapSpanBytes);
+                if (spans_bytes > static_cast<uint64_t>(size - kSnapHeaderFixedBytes)) {
+                    set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "state_seq_load: corrupt snapshot span header");
+                    return 0;
+                }
+                header_bytes = kSnapHeaderFixedBytes + static_cast<size_t>(spans_bytes);
+                if (raw_len == 0 || raw_len > static_cast<uint64_t>(size - header_bytes)) {
+                    set_last_error(h, DUPLEX_KV_ERR_INVALID_ARG, "state_seq_load: corrupt snapshot payload length");
+                    return 0;
+                }
+                restored_spans.reserve(n_spans);
+                size_t off = kSnapHeaderFixedBytes;
+                for (uint32_t i = 0; i < n_spans; ++i) {
+                    ExtraSlotSpan sp;
+                    uint64_t ex = 0;
+                    std::memcpy(&sp.start_pos, src + off, sizeof(sp.start_pos));
+                    off += sizeof(sp.start_pos);
+                    std::memcpy(&sp.end_pos, src + off, sizeof(sp.end_pos));
+                    off += sizeof(sp.end_pos);
+                    std::memcpy(&ex, src + off, sizeof(ex));
+                    off += sizeof(ex);
+                    sp.extra_slots = static_cast<size_t>(ex);
+                    restored_spans.push_back(sp);
+                }
+                raw_src = src + header_bytes;
+                raw_size = static_cast<size_t>(raw_len);
+                has_envelope = true;
+            }
+        }
+
+        const size_t loaded = llama_state_seq_set_data(h->ctx, raw_src, raw_size, static_cast<llama_seq_id>(seq_id));
         if (loaded > 0) {
             auto aud_it = h->audio_states.find(seq_id);
             if (aud_it != h->audio_states.end()) {
@@ -1285,11 +1394,19 @@ DUPLEX_KV_API size_t duplex_kv_state_seq_load(duplex_kv_handle * h, int32_t seq_
                 txt_it->second.tokens.clear();
                 txt_it->second.active = false;
             }
-            h->extra_slot_spans.erase(seq_id);
+            if (has_envelope && !restored_spans.empty()) {
+                h->extra_slot_spans[seq_id] = std::move(restored_spans);
+            } else {
+                h->extra_slot_spans.erase(seq_id);
+            }
+            if (h->last_logit_seq_id == seq_id) {
+                h->last_logit_seq_id = -1;
+            }
+            return has_envelope ? (header_bytes + loaded) : loaded;
         } else {
             set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "state_seq_load: failed to restore sequence state");
+            return 0;
         }
-        return loaded;
     } catch (...) {
         set_last_error(h, DUPLEX_KV_ERR_INTERNAL, "state_seq_load: exception caught");
         return 0;
@@ -1361,6 +1478,11 @@ DUPLEX_KV_API int32_t duplex_kv_sample_next_seq(
         set_last_error(h, DUPLEX_KV_ERR_NO_LOGITS, "sample_next_seq: no logits available");
         return -2;
     }
+    if (h->last_logit_seq_id != seq_id) {
+        set_last_error(h, DUPLEX_KV_ERR_NO_LOGITS,
+                       "sample_next_seq: last decoded logits do not belong to requested seq_id");
+        return -2;
+    }
     try {
         const float temp_q = (temperature <= 0.05f) ? 0.0f : std::round(temperature * 1000.0f) / 1000.0f;
         const int32_t k_q = std::max<int32_t>(1, top_k);
@@ -1404,7 +1526,8 @@ DUPLEX_KV_API int32_t duplex_kv_sample_next(
     float temperature,
     int32_t top_k,
     uint32_t seed) {
-    return duplex_kv_sample_next_seq(h, 0, temperature, top_k, seed);
+    const int32_t target_seq = (h && h->last_logit_seq_id >= 0) ? h->last_logit_seq_id : 0;
+    return duplex_kv_sample_next_seq(h, target_seq, temperature, top_k, seed);
 }
 
 DUPLEX_KV_API int32_t duplex_kv_sample_next_biased_seq(
@@ -1432,6 +1555,11 @@ DUPLEX_KV_API int32_t duplex_kv_sample_next_biased_seq(
     }
     if (!llama_get_logits_ith(h->ctx, -1)) {
         set_last_error(h, DUPLEX_KV_ERR_NO_LOGITS, "sample_next_biased_seq: no logits available");
+        return -2;
+    }
+    if (h->last_logit_seq_id != seq_id) {
+        set_last_error(h, DUPLEX_KV_ERR_NO_LOGITS,
+                       "sample_next_biased_seq: last decoded logits do not belong to requested seq_id");
         return -2;
     }
     try {
@@ -1486,8 +1614,9 @@ DUPLEX_KV_API int32_t duplex_kv_sample_next_biased(
     const int32_t * bias_token_ids,
     const float * bias_values,
     int32_t n_biases) {
+    const int32_t target_seq = (h && h->last_logit_seq_id >= 0) ? h->last_logit_seq_id : 0;
     return duplex_kv_sample_next_biased_seq(
-        h, 0, temperature, top_k, seed, bias_token_ids, bias_values, n_biases);
+        h, target_seq, temperature, top_k, seed, bias_token_ids, bias_values, n_biases);
 }
 
 DUPLEX_KV_API int32_t duplex_kv_sampler_reset(duplex_kv_handle * h, int32_t seq_id) {
@@ -1581,6 +1710,7 @@ DUPLEX_KV_API int32_t duplex_kv_image_rgb(
         }
 
         llama_pos next = current_pos;
+        h->last_logit_seq_id = -1;
         if (mtmd_helper_eval_chunks(h->mctx, h->ctx, chunks.get(), current_pos,
                                     seq_id, llama_n_batch(h->ctx), false, &next) != 0 ||
             next <= current_pos) {
